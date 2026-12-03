@@ -20,10 +20,10 @@ input double InpTrailDistance   = 5.0;
 
 input group "=== DAILY SETTINGS ==="
 input int    InpMaxLossCount    = 2;
-input double InpDailyMaxLoss    = 100.0;
+input double InpDailyMaxLoss    = 60.0;
 
 input group "=== TRADE LIMIT ==="
-input int    InpMaxTrades       = 20;
+input int    InpMaxTrades       = 10;
 
 input group "=== CLICK PROTECTION ==="
 input int    InpClickCooldownMs = 1000;
