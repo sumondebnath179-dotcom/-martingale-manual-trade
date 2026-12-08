@@ -1,10 +1,10 @@
-//+------------------------------------------------------------------+
-//| Martingale_Manually_Trade_v3.23.mq5                              |
+//| Martingale_Manually_Trade_v3.29.mq5                              |
 //| Manual Basket Manager - Max 5 Trades, $30 Basket SL, 2 Baskets   |
+//| Added: Accurate News Filter + One-Click Close All + UI News Info |
 //+------------------------------------------------------------------+
 #property strict
-#property version   "3.23"
-#property description "Manual Basket Manager - Auto Journal CSV Generator"
+#property version   "3.29"
+#property description "Manual Basket Manager - Losing Basket Daily Lock + News Filter"
 
 #include <Trade/Trade.mqh>
 CTrade trade;
@@ -20,7 +20,7 @@ input bool   InpUseTrailing     = true;
 input double InpTrailDistance   = 5.0;
 
 input group "=== DAILY SETTINGS ==="
-input int    InpMaxBasketsPerDay = 10;   // Max Baskets allowed per day
+input int    InpMaxLosingBasketsPerDay = 2; // Max losing baskets allowed per day
 
 input group "=== TRADE LIMIT ==="
 input int    InpMaxTrades       = 5;    // Max trades per basket
@@ -42,6 +42,14 @@ input bool   InpUseMarginProtection = true;
 input double InpMinFreeMargin       = 0.0;
 input double InpMinMarginLevel      = 200.0;
 
+//====================== NEWS FILTER SETTINGS ========================
+input group "=== ECONOMIC NEWS FILTER ==="
+input bool   InpUseNewsFilter       = true;  // Enable/Disable News Filter
+input int    InpNewsMinutesBefore   = 30;    // Block trade X minutes BEFORE news
+input int    InpNewsMinutesAfter    = 20;    // Block trade X minutes AFTER news
+input int    InpMinNewsImportance   = 3;     // Importance (1=Low, 2=Medium, 3=High)
+input string InpNewsCurrencyOverride = "";   // Leave empty to auto-detect from Symbol
+
 input group "=== JOURNAL SETTINGS ==="
 input bool   InpEnableJournal   = true;
 input string InpJournalFileName = "Trading_Journal.csv";
@@ -61,7 +69,7 @@ input bool   MTF_EnableAlerts    = true;
 
 //====================== GLOBAL VARIABLES ============================
 string prefix;
-string gvDay, gvBasketsCount, gvClose, gvAccountClose;
+string gvDay, gvBasketsCount, gvLoss, gvClose, gvAccountClose;
 string gvTrailActive, gvTrailPeak;
 
 // Journal Globals
@@ -71,9 +79,10 @@ string gvJournalLots;
 string gvJournalProfit;
 string gvJournalType;
 
-int    dailyBasketsCount = 0;
-double dailyRealizedPL   = 0.0;
-int    currentDay        = 0;
+int    dailyBasketsCount       = 0;
+int    dailyLosingBasketsCount = 0;
+double dailyRealizedPL         = 0.0;
+int    currentDay              = 0;
 
 bool closingBasket       = false;
 bool accountClosePending = false;
@@ -81,7 +90,6 @@ bool trailActive         = false;
 double trailPeak         = 0.0;
 
 ulong lastActionTick      = 0;
-ulong closeAllConfirmTime = 0;
 
 //====================== UI VARIABLES ================================
 int btnPanelX = 800;
@@ -114,6 +122,7 @@ string BTN_PLUS         = "MBM_PLUS";
 string BTN_MINUS        = "MBM_MINUS";
 
 string LBL_STATUS       = "MBM_STATUS";
+string LBL_NEWS         = "MBM_NEWS"; // নতুন লেবেল নিউজের জন্য
 string LBL_BALANCE      = "MBM_BALANCE";
 string LBL_EQUITY       = "MBM_EQUITY";
 string LBL_FLOAT        = "MBM_FLOAT";
@@ -127,21 +136,36 @@ string HIST_LBL[20];
 //====================== MTF DASHBOARD VARIABLES =====================
 #define MTF_TF_COUNT 5
 
-ENUM_TIMEFRAMES mtfTFs[MTF_TF_COUNT]      = {PERIOD_M5, PERIOD_M15, PERIOD_H1, PERIOD_H4, PERIOD_D1};
-string          mtfTF_Names[MTF_TF_COUNT] = {"M5", "M15", "H1", "H4", "D1"};
+ENUM_TIMEFRAMES mtfTFs[MTF_TF_COUNT]      =
+{
+   PERIOD_M5,
+   PERIOD_M15,
+   PERIOD_H1,
+   PERIOD_H4,
+   PERIOD_D1
+};
 
-int    mtfEmaFastHandles[MTF_TF_COUNT];
-int    mtfEmaSlowHandles[MTF_TF_COUNT];
+string mtfTF_Names[MTF_TF_COUNT] =
+{
+   "M5",
+   "M15",
+   "H1",
+   "H4",
+   "D1"
+};
+
+int mtfEmaFastHandles[MTF_TF_COUNT];
+int mtfEmaSlowHandles[MTF_TF_COUNT];
 
 string MTF_OBJ_PREFIX = "MTF_Dashboard_";
 
 struct MTFTrendInfo
 {
-   double   emaFast;
-   double   emaSlow;
-   double   price;
-   int      trend;
-   color    trendColor;
+   double emaFast;
+   double emaSlow;
+   double price;
+   int    trend;
+   color  trendColor;
 };
 
 MTFTrendInfo mtfTrends[MTF_TF_COUNT];
@@ -181,7 +205,11 @@ int VolumeDigits(const string symbol)
 
 double NormalizePrice(const string symbol, double price)
 {
-   double tickSize = SymbolInfoDouble(symbol, SYMBOL_TRADE_TICK_SIZE);
+   double tickSize =
+      SymbolInfoDouble(
+         symbol,
+         SYMBOL_TRADE_TICK_SIZE
+      );
 
    if(tickSize <= 0.0)
       return NormalizeDouble(price, PriceDigits(symbol));
@@ -226,15 +254,137 @@ bool CooldownPassed()
    return true;
 }
 
+//====================== NEWS FILTER LOGIC ===========================
+void GetNewsDisplayInfo(string &newsText, color &newsColor)
+{
+   newsText = "News: No blocking news";
+   newsColor = clrLightGray;
+
+   if(!InpUseNewsFilter)
+   {
+      newsText = "News: Filter OFF";
+      return;
+   }
+
+   datetime now = TimeTradeServer();
+   datetime from = now - (InpNewsMinutesAfter * 60);
+   datetime to   = now + (24 * 3600); // Look 24 hours ahead for display
+
+   MqlCalendarValue values[];
+   int total = CalendarValueHistory(values, from, to);
+
+   if(total < 0)
+   {
+      newsText = "News: Calendar unavailable";
+      newsColor = clrRed;
+      return;
+   }
+
+   if(total == 0) return;
+
+   string baseCur = SymbolInfoString(ManagedSymbol(), SYMBOL_CURRENCY_BASE);
+   string quoteCur = SymbolInfoString(ManagedSymbol(), SYMBOL_CURRENCY_PROFIT);
+
+   if(InpNewsCurrencyOverride != "")
+   {
+      baseCur = InpNewsCurrencyOverride;
+      quoteCur = InpNewsCurrencyOverride;
+   }
+
+   datetime nearestTime = 0;
+   bool isBlocked = false;
+
+   for(int i = 0; i < ArraySize(values); i++)
+   {
+      MqlCalendarEvent event;
+      if(!CalendarEventById(values[i].event_id, event)) continue;
+      if((int)event.importance < InpMinNewsImportance) continue;
+
+      MqlCalendarCountry country;
+      if(!CalendarCountryById(event.country_id, country)) continue;
+
+      if(country.currency != baseCur && country.currency != quoteCur) continue;
+
+      datetime newsTime = values[i].time;
+
+      // Check if it falls within the blocking window
+      if(newsTime >= now - (InpNewsMinutesAfter * 60) && newsTime <= now + (InpNewsMinutesBefore * 60))
+      {
+         isBlocked = true;
+      }
+
+      // Find the nearest news to display
+      if(newsTime >= now - (InpNewsMinutesAfter * 60) && (nearestTime == 0 || newsTime < nearestTime))
+      {
+         nearestTime = newsTime;
+         string impStr = "Low";
+         if((int)event.importance == 2) impStr = "Medium";
+         if((int)event.importance >= 3) impStr = "High";
+
+         newsText = StringFormat("News: %s | %s | %s", event.name, country.currency, impStr);
+      }
+   }
+
+   if(isBlocked) newsColor = clrOrangeRed;
+}
+
+bool IsNewsTimeBlocked()
+{
+   if(!InpUseNewsFilter) return false;
+
+   datetime now = TimeTradeServer();
+   datetime from = now - (InpNewsMinutesAfter * 60);
+   datetime to   = now + (InpNewsMinutesBefore * 60);
+
+   MqlCalendarValue values[];
+   int total = CalendarValueHistory(values, from, to);
+
+   if(total < 0)
+   {
+      Print("NEWS FILTER WARNING: Economic Calendar data unavailable. New trade blocked for safety.");
+      return true;
+   }
+
+   if(total == 0) return false;
+
+   string baseCur = SymbolInfoString(ManagedSymbol(), SYMBOL_CURRENCY_BASE);
+   string quoteCur = SymbolInfoString(ManagedSymbol(), SYMBOL_CURRENCY_PROFIT);
+
+   if(InpNewsCurrencyOverride != "")
+   {
+      baseCur = InpNewsCurrencyOverride;
+      quoteCur = InpNewsCurrencyOverride;
+   }
+
+   for(int i = 0; i < ArraySize(values); i++)
+   {
+      MqlCalendarEvent event;
+      if(!CalendarEventById(values[i].event_id, event)) continue;
+      if((int)event.importance < InpMinNewsImportance) continue;
+
+      MqlCalendarCountry country;
+      if(!CalendarCountryById(event.country_id, country)) continue;
+
+      string newsCurrency = country.currency;
+
+      if(newsCurrency == baseCur || newsCurrency == quoteCur)
+      {
+         Print("NEWS FILTER BLOCKED: ", event.name, " | Currency: ", newsCurrency, " | News Time: ", TimeToString(values[i].time, TIME_DATE | TIME_MINUTES));
+         return true;
+      }
+   }
+
+   return false;
+}
+
 //====================== SAVE / LOAD ================================
 void SaveData()
 {
    GlobalVariableSet(gvDay, currentDay);
    GlobalVariableSet(gvBasketsCount, dailyBasketsCount);
-
+   GlobalVariableSet(gvLoss, dailyLosingBasketsCount);
    GlobalVariableSet(gvClose, closingBasket ? 1.0 : 0.0);
    GlobalVariableSet(gvAccountClose, accountClosePending ? 1.0 : 0.0);
-
    GlobalVariableSet(gvTrailActive, trailActive ? 1.0 : 0.0);
    GlobalVariableSet(gvTrailPeak, trailPeak);
 }
@@ -250,41 +400,23 @@ void LoadData()
 {
    int today = GetServerDay();
 
-   currentDay =
-      GlobalVariableCheck(gvDay)
-      ? (int)GlobalVariableGet(gvDay)
-      : today;
+   currentDay = GlobalVariableCheck(gvDay) ? (int)GlobalVariableGet(gvDay) : today;
+   dailyBasketsCount = GlobalVariableCheck(gvBasketsCount) ? (int)GlobalVariableGet(gvBasketsCount) : 0;
+   dailyLosingBasketsCount = GlobalVariableCheck(gvLoss) ? (int)GlobalVariableGet(gvLoss) : 0;
 
-   dailyBasketsCount =
-      GlobalVariableCheck(gvBasketsCount)
-      ? (int)GlobalVariableGet(gvBasketsCount)
-      : 0;
-
-   closingBasket =
-      GlobalVariableCheck(gvClose) &&
-      GlobalVariableGet(gvClose) > 0.5;
-
-   accountClosePending =
-      GlobalVariableCheck(gvAccountClose) &&
-      GlobalVariableGet(gvAccountClose) > 0.5;
-
-   trailActive =
-      GlobalVariableCheck(gvTrailActive) &&
-      GlobalVariableGet(gvTrailActive) > 0.5;
-
-   trailPeak =
-      GlobalVariableCheck(gvTrailPeak)
-      ? GlobalVariableGet(gvTrailPeak)
-      : 0.0;
+   closingBasket = GlobalVariableCheck(gvClose) && GlobalVariableGet(gvClose) > 0.5;
+   accountClosePending = GlobalVariableCheck(gvAccountClose) && GlobalVariableGet(gvAccountClose) > 0.5;
+   trailActive = GlobalVariableCheck(gvTrailActive) && GlobalVariableGet(gvTrailActive) > 0.5;
+   trailPeak = GlobalVariableCheck(gvTrailPeak) ? GlobalVariableGet(gvTrailPeak) : 0.0;
 
    if(currentDay != today)
    {
       currentDay = today;
       dailyBasketsCount = 0;
+      dailyLosingBasketsCount = 0;
    }
 
-   if(!trailActive)
-      trailPeak = 0.0;
+   if(!trailActive) trailPeak = 0.0;
 
    SaveData();
 }
@@ -292,172 +424,90 @@ void LoadData()
 //====================== JOURNAL SYSTEM ==============================
 string JournalBasketID()
 {
-   if(!GlobalVariableCheck(gvJournalID))
-      return "";
-
+   if(!GlobalVariableCheck(gvJournalID)) return "";
    double id = GlobalVariableGet(gvJournalID);
-
-   if(id <= 0.0)
-      return "";
-
+   if(id <= 0.0) return "";
    return "B_" + IntegerToString((long)id);
 }
 
 string JournalBasketType()
 {
-   if(!GlobalVariableCheck(gvJournalType))
-      return "";
-
+   if(!GlobalVariableCheck(gvJournalType)) return "";
    double type = GlobalVariableGet(gvJournalType);
-
-   if(type > 0.0)
-      return "BUY";
-
-   if(type < 0.0)
-      return "SELL";
-
+   if(type > 0.0) return "BUY";
+   if(type < 0.0) return "SELL";
    return "";
+}
+
+bool IsManagedPositionID(const ulong positionID)
+{
+   if(positionID == 0) return false;
+   datetime now = TimeTradeServer();
+   if(!HistorySelect(0, now + 3600)) return false;
+   
+   int total = HistoryDealsTotal();
+   for(int i = 0; i < total; i++)
+   {
+      ulong deal = HistoryDealGetTicket(i);
+      if(deal == 0) continue;
+      if(HistoryDealGetString(deal, DEAL_SYMBOL) != ManagedSymbol()) continue;
+      if((ulong)HistoryDealGetInteger(deal, DEAL_POSITION_ID) != positionID) continue;
+
+      long magic = HistoryDealGetInteger(deal, DEAL_MAGIC);
+      ENUM_DEAL_ENTRY entry = (ENUM_DEAL_ENTRY)HistoryDealGetInteger(deal, DEAL_ENTRY);
+
+      if((ulong)magic == InpMagic && (entry == DEAL_ENTRY_IN || entry == DEAL_ENTRY_INOUT)) return true;
+   }
+   return false;
 }
 
 void InitJournalGlobals()
 {
-   gvJournalID     = prefix + "_JRN_ID";
+   gvJournalID = prefix + "_JRN_ID";
    gvJournalOrders = prefix + "_JRN_ORD";
-   gvJournalLots   = prefix + "_JRN_LOT";
+   gvJournalLots = prefix + "_JRN_LOT";
    gvJournalProfit = prefix + "_JRN_PRF";
-   gvJournalType   = prefix + "_JRN_TYP";
+   gvJournalType = prefix + "_JRN_TYP";
 }
 
 void Journal_WriteDetail(ulong deal_ticket)
 {
-   if(!InpEnableJournal)
-      return;
+   if(!InpEnableJournal) return;
+   if(!HistoryDealSelect(deal_ticket)) return;
 
-   if(!HistoryDealSelect(deal_ticket))
-      return;
-
-   int handle = FileOpen(
-      InpJournalFileName,
-      FILE_READ | FILE_WRITE | FILE_CSV | FILE_ANSI,
-      ','
-   );
-
-   if(handle == INVALID_HANDLE)
-      return;
+   int handle = FileOpen(InpJournalFileName, FILE_READ | FILE_WRITE | FILE_CSV | FILE_ANSI, ',');
+   if(handle == INVALID_HANDLE) return;
 
    FileSeek(handle, 0, SEEK_END);
-
    if(FileTell(handle) == 0)
    {
-      FileWrite(
-         handle,
-         "Row Type",
-         "Basket ID",
-         "Date",
-         "Time",
-         "Symbol",
-         "Type",
-         "Orders",
-         "Total Lot",
-         "Net Profit",
-         "Comment"
-      );
+      FileWrite(handle, "Row Type", "Basket ID", "Date", "Time", "Symbol", "Type", "Orders", "Total Lot", "Net Profit", "Comment");
    }
 
-   datetime dt =
-      (datetime)HistoryDealGetInteger(
-         deal_ticket,
-         DEAL_TIME
-      );
-
+   datetime dt = (datetime)HistoryDealGetInteger(deal_ticket, DEAL_TIME);
    MqlDateTime time_struct;
    TimeToStruct(dt, time_struct);
 
-   string date_str = StringFormat(
-      "%04d.%02d.%02d",
-      time_struct.year,
-      time_struct.mon,
-      time_struct.day
-   );
+   string date_str = StringFormat("%04d.%02d.%02d", time_struct.year, time_struct.mon, time_struct.day);
+   string time_str = StringFormat("%02d:%02d:%02d", time_struct.hour, time_struct.min, time_struct.sec);
 
-   string time_str = StringFormat(
-      "%02d:%02d:%02d",
-      time_struct.hour,
-      time_struct.min,
-      time_struct.sec
-   );
-
-   long type =
-      HistoryDealGetInteger(
-         deal_ticket,
-         DEAL_TYPE
-      );
-
-   string type_str =
-      type == DEAL_TYPE_BUY
-      ? "SELL (Close BUY)"
-      : "BUY (Close SELL)";
+   long type = HistoryDealGetInteger(deal_ticket, DEAL_TYPE);
+   string type_str = (type == DEAL_TYPE_BUY) ? "SELL (Close BUY)" : "BUY (Close SELL)";
 
    string basketID = JournalBasketID();
+   if(basketID == "") basketID = "B_MANUAL";
 
-   if(basketID == "")
-      basketID = "B_MANUAL";
+   double volume = HistoryDealGetDouble(deal_ticket, DEAL_VOLUME);
+   double net = HistoryDealGetDouble(deal_ticket, DEAL_PROFIT) + HistoryDealGetDouble(deal_ticket, DEAL_SWAP) + HistoryDealGetDouble(deal_ticket, DEAL_COMMISSION) + HistoryDealGetDouble(deal_ticket, DEAL_FEE);
 
-   double volume =
-      HistoryDealGetDouble(
-         deal_ticket,
-         DEAL_VOLUME
-      );
-
-   double profit =
-      HistoryDealGetDouble(
-         deal_ticket,
-         DEAL_PROFIT
-      );
-
-   double swap =
-      HistoryDealGetDouble(
-         deal_ticket,
-         DEAL_SWAP
-      );
-
-   double comm =
-      HistoryDealGetDouble(
-         deal_ticket,
-         DEAL_COMMISSION
-      );
-
-   double net = profit + swap + comm;
-
-   FileWrite(
-      handle,
-      "DETAIL",
-      basketID,
-      date_str,
-      time_str,
-      HistoryDealGetString(
-         deal_ticket,
-         DEAL_SYMBOL
-      ),
-      type_str,
-      "1",
-      DoubleToString(volume, 2),
-      DoubleToString(net, 2),
-      HistoryDealGetString(
-         deal_ticket,
-         DEAL_COMMENT
-      )
-   );
-
+   FileWrite(handle, "DETAIL", basketID, date_str, time_str, HistoryDealGetString(deal_ticket, DEAL_SYMBOL), type_str, "1", DoubleToString(volume, 2), DoubleToString(net, 2), HistoryDealGetString(deal_ticket, DEAL_COMMENT));
    FileClose(handle);
 }
 
 void Journal_WriteSummary()
 {
    string basketID = JournalBasketID();
-
-   if(basketID == "")
-      return;
+   if(basketID == "") return;
 
    if(InpEnableJournal)
    {
@@ -474,21 +524,14 @@ void Journal_WriteSummary()
       string time_str = StringFormat("%02d:%02d:%02d", time_struct.hour, time_struct.min, time_struct.sec);
 
       int handle = FileOpen(InpJournalFileName, FILE_READ | FILE_WRITE | FILE_CSV | FILE_ANSI, ',');
-
       if(handle != INVALID_HANDLE)
       {
          FileSeek(handle, 0, SEEK_END);
-         FileWrite(
-            handle,
-            "SUMMARY", basketID, date_str, time_str, ManagedSymbol(),
-            type, IntegerToString(orders), DoubleToString(lots, 2),
-            DoubleToString(net, 2), "Basket Closed"
-         );
+         FileWrite(handle, "SUMMARY", basketID, date_str, time_str, ManagedSymbol(), type, IntegerToString(orders), DoubleToString(lots, 2), DoubleToString(net, 2), "Basket Closed");
          FileClose(handle);
       }
    }
 
-   // Reset Numeric Global Variables for next Basket (Always do this)
    GlobalVariableSet(gvJournalID, 0.0);
    GlobalVariableSet(gvJournalOrders, 0.0);
    GlobalVariableSet(gvJournalLots, 0.0);
@@ -499,90 +542,39 @@ void Journal_WriteSummary()
 //====================== FILTERS & COUNTS ============================
 bool IsManagedPosition()
 {
-   if(
-      (ulong)PositionGetInteger(POSITION_MAGIC)
-      != InpMagic
-   )
-   {
-      return false;
-   }
-
-   if(
-      PositionGetString(POSITION_SYMBOL)
-      != ManagedSymbol()
-   )
-   {
-      return false;
-   }
-
+   if((ulong)PositionGetInteger(POSITION_MAGIC) != InpMagic) return false;
+   if(PositionGetString(POSITION_SYMBOL) != ManagedSymbol()) return false;
    return true;
 }
 
 bool IsManagedOrder()
 {
-   if(
-      (ulong)OrderGetInteger(ORDER_MAGIC)
-      != InpMagic
-   )
-   {
-      return false;
-   }
-
-   if(
-      OrderGetString(ORDER_SYMBOL)
-      != ManagedSymbol()
-   )
-   {
-      return false;
-   }
-
+   if((ulong)OrderGetInteger(ORDER_MAGIC) != InpMagic) return false;
+   if(OrderGetString(ORDER_SYMBOL) != ManagedSymbol()) return false;
    return true;
 }
 
 int CountPositions()
 {
    int count = 0;
-
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
-      if(
-         PositionGetTicket(i) > 0 &&
-         IsManagedPosition()
-      )
-      {
-         count++;
-      }
+      if(PositionGetTicket(i) > 0 && IsManagedPosition()) count++;
    }
-
    return count;
 }
 
 int TotalExposure()
 {
    int count = 0;
-
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
-      if(
-         PositionGetTicket(i) > 0 &&
-         IsManagedPosition()
-      )
-      {
-         count++;
-      }
+      if(PositionGetTicket(i) > 0 && IsManagedPosition()) count++;
    }
-
    for(int i = OrdersTotal() - 1; i >= 0; i--)
    {
-      if(
-         OrderGetTicket(i) > 0 &&
-         IsManagedOrder()
-      )
-      {
-         count++;
-      }
+      if(OrderGetTicket(i) > 0 && IsManagedOrder()) count++;
    }
-
    return count;
 }
 
@@ -593,311 +585,139 @@ bool HasExposure()
 
 bool HasAnyAccountExposure()
 {
-   return PositionsTotal() > 0 || OrdersTotal() > 0;
+   return (PositionsTotal() > 0 || OrdersTotal() > 0);
 }
 
 int GetBasketDirection()
 {
    bool hasBuy = false;
    bool hasSell = false;
-
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
       ulong ticket = PositionGetTicket(i);
-
-      if(ticket == 0 || !IsManagedPosition())
-         continue;
-
-      ENUM_POSITION_TYPE type =
-         (ENUM_POSITION_TYPE)PositionGetInteger(
-            POSITION_TYPE
-         );
-
-      if(type == POSITION_TYPE_BUY)
-         hasBuy = true;
-
-      if(type == POSITION_TYPE_SELL)
-         hasSell = true;
+      if(ticket == 0 || !IsManagedPosition()) continue;
+      ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+      if(type == POSITION_TYPE_BUY) hasBuy = true;
+      if(type == POSITION_TYPE_SELL) hasSell = true;
    }
-
-   if(hasBuy && hasSell)
-      return 2;
-
-   if(hasBuy)
-      return 1;
-
-   if(hasSell)
-      return -1;
-
+   if(hasBuy && hasSell) return 2;
+   if(hasBuy) return 1;
+   if(hasSell) return -1;
    return 0;
 }
 
 double BasketProfit()
 {
    double total = 0.0;
-
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
       ulong ticket = PositionGetTicket(i);
-
-      if(ticket == 0 || !IsManagedPosition())
-         continue;
-
-      total += PositionGetDouble(POSITION_PROFIT);
-      total += PositionGetDouble(POSITION_SWAP);
+      if(ticket == 0 || !IsManagedPosition()) continue;
+      total += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
    }
-
    return total;
 }
 
 bool DailyLocked()
 {
-   return (dailyBasketsCount >= InpMaxBasketsPerDay);
+   return (dailyLosingBasketsCount >= InpMaxLosingBasketsPerDay);
 }
 
 //====================== DAILY STATS =================================
 double ManagedFloatingPL()
 {
    double total = 0.0;
-
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
       ulong ticket = PositionGetTicket(i);
-
-      if(ticket == 0 || !IsManagedPosition())
-         continue;
-
-      total += PositionGetDouble(POSITION_PROFIT);
-      total += PositionGetDouble(POSITION_SWAP);
+      if(ticket == 0 || !IsManagedPosition()) continue;
+      total += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
    }
-
    return total;
 }
 
 void RecalculateDailyStats()
 {
    datetime now = TimeTradeServer();
-
    MqlDateTime dt;
    TimeToStruct(now, dt);
-
-   dt.hour = 0;
-   dt.min  = 0;
-   dt.sec  = 0;
-
+   dt.hour = 0; dt.min = 0; dt.sec = 0;
    datetime dayStart = StructToTime(dt);
 
    dailyRealizedPL = 0.0;
-
-   if(!HistorySelect(dayStart, now + 3600))
-      return;
+   if(!HistorySelect(dayStart, now + 3600)) return;
 
    int total = HistoryDealsTotal();
-
    for(int i = 0; i < total; i++)
    {
       ulong ticket = HistoryDealGetTicket(i);
+      if(ticket == 0) continue;
+      if(HistoryDealGetString(ticket, DEAL_SYMBOL) != ManagedSymbol()) continue;
+      if((ulong)HistoryDealGetInteger(ticket, DEAL_MAGIC) != InpMagic) continue;
 
-      if(ticket == 0)
-         continue;
-
-      if(
-         HistoryDealGetString(
-            ticket,
-            DEAL_SYMBOL
-         ) != ManagedSymbol()
-      )
-      {
-         continue;
-      }
-
-      if(
-         (ulong)HistoryDealGetInteger(
-            ticket,
-            DEAL_MAGIC
-         ) != InpMagic
-      )
-      {
-         continue;
-      }
-
-      dailyRealizedPL +=
-         HistoryDealGetDouble(
-            ticket,
-            DEAL_PROFIT
-         );
-
-      dailyRealizedPL +=
-         HistoryDealGetDouble(
-            ticket,
-            DEAL_SWAP
-         );
-
-      dailyRealizedPL +=
-         HistoryDealGetDouble(
-            ticket,
-            DEAL_COMMISSION
-         );
-
-      dailyRealizedPL +=
-         HistoryDealGetDouble(
-            ticket,
-            DEAL_FEE
-         );
+      dailyRealizedPL += HistoryDealGetDouble(ticket, DEAL_PROFIT);
+      dailyRealizedPL += HistoryDealGetDouble(ticket, DEAL_SWAP);
+      dailyRealizedPL += HistoryDealGetDouble(ticket, DEAL_COMMISSION);
+      dailyRealizedPL += HistoryDealGetDouble(ticket, DEAL_FEE);
    }
 }
 
 void CheckNewDay()
 {
    int today = GetServerDay();
-
    if(today != currentDay)
    {
       currentDay = today;
       dailyBasketsCount = 0;
+      dailyLosingBasketsCount = 0;
       dailyRealizedPL = 0.0;
-
       SaveData();
       RecalculateDailyStats();
    }
 }
 
 //====================== MARGIN & LOT VALIDATION =====================
-bool CheckMarginProtection(
-   bool isBuy,
-   double lot,
-   string symbol
-)
+bool CheckMarginProtection(bool isBuy, double lot, string symbol)
 {
-   if(!InpUseMarginProtection)
-      return true;
-
+   if(!InpUseMarginProtection) return true;
    MqlTick tick;
+   if(!SymbolInfoTick(symbol, tick)) return false;
 
-   if(!SymbolInfoTick(symbol, tick))
-      return false;
-
-   ENUM_ORDER_TYPE orderType =
-      isBuy
-      ? ORDER_TYPE_BUY
-      : ORDER_TYPE_SELL;
-
-   double price =
-      isBuy
-      ? tick.ask
-      : tick.bid;
-
+   ENUM_ORDER_TYPE orderType = isBuy ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
+   double price = isBuy ? tick.ask : tick.bid;
    double requiredMargin = 0.0;
 
-   if(
-      !OrderCalcMargin(
-         orderType,
-         symbol,
-         lot,
-         price,
-         requiredMargin
-      )
-   )
-   {
-      return false;
-   }
+   if(!OrderCalcMargin(orderType, symbol, lot, price, requiredMargin)) return false;
 
-   double currentFree =
-      AccountInfoDouble(
-         ACCOUNT_MARGIN_FREE
-      );
+   double currentFree = AccountInfoDouble(ACCOUNT_MARGIN_FREE);
+   double currentMargin = AccountInfoDouble(ACCOUNT_MARGIN);
+   double equity = AccountInfoDouble(ACCOUNT_EQUITY);
 
-   double currentMargin =
-      AccountInfoDouble(
-         ACCOUNT_MARGIN
-      );
+   double projectedFree = currentFree - requiredMargin;
+   double projectedMargin = currentMargin + requiredMargin;
+   double projectedLevel = projectedMargin > 0.0 ? equity / projectedMargin * 100.0 : 0.0;
 
-   double equity =
-      AccountInfoDouble(
-         ACCOUNT_EQUITY
-      );
-
-   double projectedFree =
-      currentFree - requiredMargin;
-
-   double projectedMargin =
-      currentMargin + requiredMargin;
-
-   double projectedLevel =
-      projectedMargin > 0.0
-      ? equity / projectedMargin * 100.0
-      : 0.0;
-
-   if(projectedFree < InpMinFreeMargin)
-      return false;
-
-   if(
-      InpMinMarginLevel > 0.0 &&
-      projectedMargin > 0.0 &&
-      projectedLevel < InpMinMarginLevel
-   )
-   {
-      return false;
-   }
+   if(projectedFree < InpMinFreeMargin) return false;
+   if(InpMinMarginLevel > 0.0 && projectedMargin > 0.0 && projectedLevel < InpMinMarginLevel) return false;
 
    return true;
 }
 
-bool ValidateLot(
-   string symbol,
-   double &lot
-)
+bool ValidateLot(string symbol, double &lot)
 {
-   double minLot =
-      SymbolInfoDouble(
-         symbol,
-         SYMBOL_VOLUME_MIN
-      );
+   double minLot = SymbolInfoDouble(symbol, SYMBOL_VOLUME_MIN);
+   double maxLot = SymbolInfoDouble(symbol, SYMBOL_VOLUME_MAX);
+   double step = SymbolInfoDouble(symbol, SYMBOL_VOLUME_STEP);
 
-   double maxLot =
-      SymbolInfoDouble(
-         symbol,
-         SYMBOL_VOLUME_MAX
-      );
+   if(step <= 0.0 || minLot <= 0.0 || maxLot <= 0.0) return false;
+   if(InpLot < minLot || InpLot > maxLot) return false;
 
-   double step =
-      SymbolInfoDouble(
-         symbol,
-         SYMBOL_VOLUME_STEP
-      );
+   double steps = MathRound(InpLot / step);
+   double normalized = steps * step;
 
-   if(
-      step <= 0.0 ||
-      minLot <= 0.0 ||
-      maxLot <= 0.0
-   )
-   {
-      return false;
-   }
+   if(MathAbs(normalized - InpLot) > 0.0000001) return false;
 
-   if(InpLot < minLot || InpLot > maxLot)
-      return false;
-
-   double steps =
-      MathRound(InpLot / step);
-
-   double normalized =
-      steps * step;
-
-   if(
-      MathAbs(normalized - InpLot)
-      > 0.0000001
-   )
-   {
-      return false;
-   }
-
-   lot =
-      NormalizeDouble(
-         normalized,
-         VolumeDigits(symbol)
-      );
-
+   lot = NormalizeDouble(normalized, VolumeDigits(symbol));
    return true;
 }
 
@@ -907,10 +727,7 @@ void CloseAllManagedPositions()
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
       ulong ticket = PositionGetTicket(i);
-
-      if(ticket == 0 || !IsManagedPosition())
-         continue;
-
+      if(ticket == 0 || !IsManagedPosition()) continue;
       trade.PositionClose(ticket);
    }
 }
@@ -920,10 +737,7 @@ void DeleteAllManagedPending()
    for(int i = OrdersTotal() - 1; i >= 0; i--)
    {
       ulong ticket = OrderGetTicket(i);
-
-      if(ticket == 0 || !IsManagedOrder())
-         continue;
-
+      if(ticket == 0 || !IsManagedOrder()) continue;
       trade.OrderDelete(ticket);
    }
 }
@@ -939,9 +753,7 @@ void CloseAllAccountPositions()
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
       ulong ticket = PositionGetTicket(i);
-
-      if(ticket > 0)
-         trade.PositionClose(ticket);
+      if(ticket > 0) trade.PositionClose(ticket);
    }
 }
 
@@ -950,9 +762,7 @@ void DeleteAllAccountPending()
    for(int i = OrdersTotal() - 1; i >= 0; i--)
    {
       ulong ticket = OrderGetTicket(i);
-
-      if(ticket > 0)
-         trade.OrderDelete(ticket);
+      if(ticket > 0) trade.OrderDelete(ticket);
    }
 }
 
@@ -971,135 +781,56 @@ void ProcessAccountCloseAll()
 //====================== OPEN TRADE ==================================
 void OpenTrade(const bool isBuy)
 {
-   if(accountClosePending)
-   {
-      Print("BLOCKED: accountClosePending = true");
-      return;
-   }
-
-   if(closingBasket)
-   {
-      Print("BLOCKED: closingBasket = true");
-      return;
-   }
+   if(accountClosePending) { Print("BLOCKED: accountClosePending = true"); return; }
+   if(closingBasket) { Print("BLOCKED: closingBasket = true"); return; }
 
    if(DailyLocked())
    {
-      Print("BLOCKED: DailyLocked. Max Baskets Per Day Reached.");
+      Print("BLOCKED: DailyLocked. Max Losing Baskets Per Day Reached.");
+      return;
+   }
+
+   if(IsNewsTimeBlocked())
+   {
+      Print("BLOCKED: High-impact news window. Trade skipped.");
       return;
    }
 
    int direction = GetBasketDirection();
+   if(direction == 2) { Print("BLOCKED: basket has both BUY and SELL"); return; }
+   if(direction == 1 && !isBuy) { Print("BLOCKED: basket is BUY, SELL not allowed"); return; }
+   if(direction == -1 && isBuy) { Print("BLOCKED: basket is SELL, BUY not allowed"); return; }
 
-   if(direction == 2)
-   {
-      Print("BLOCKED: basket has both BUY and SELL");
-      return;
-   }
-
-   if(direction == 1 && !isBuy)
-   {
-      Print("BLOCKED: basket is BUY, SELL not allowed");
-      return;
-   }
-
-   if(direction == -1 && isBuy)
-   {
-      Print("BLOCKED: basket is SELL, BUY not allowed");
-      return;
-   }
-
-   if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED))
-   {
-      Print("BLOCKED: Algo Trading OFF");
-      return;
-   }
-
-   if(!MQLInfoInteger(MQL_TRADE_ALLOWED))
-   {
-      Print("BLOCKED: EA Algo Trading OFF");
-      return;
-   }
-
-   if(TotalExposure() >= InpMaxTrades)
-   {
-      Print("BLOCKED: max trades reached");
-      return;
-   }
+   if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED)) { Print("BLOCKED: Algo Trading OFF"); return; }
+   if(!MQLInfoInteger(MQL_TRADE_ALLOWED)) { Print("BLOCKED: EA Algo Trading OFF"); return; }
+   if(TotalExposure() >= InpMaxTrades) { Print("BLOCKED: max trades reached"); return; }
 
    string symbol = ManagedSymbol();
+   if(!SymbolSelect(symbol, true)) return;
 
-   if(!SymbolSelect(symbol, true))
-      return;
-
-   long currentSpread =
-      SymbolInfoInteger(
-         symbol,
-         SYMBOL_SPREAD
-      );
-
-   if(currentSpread > InpMaxSpreadPoints)
-   {
-      Print("BLOCKED: spread too high");
-      return;
-   }
+   long currentSpread = SymbolInfoInteger(symbol, SYMBOL_SPREAD);
+   if(currentSpread > InpMaxSpreadPoints) { Print("BLOCKED: spread too high"); return; }
 
    double lot = 0.0;
-
-   if(!ValidateLot(symbol, lot))
-      return;
-
-   if(!CheckMarginProtection(isBuy, lot, symbol))
-      return;
-
-   if(!CooldownPassed())
-      return;
+   if(!ValidateLot(symbol, lot)) return;
+   if(!CheckMarginProtection(isBuy, lot, symbol)) return;
+   if(!CooldownPassed()) return;
 
    trade.SetExpertMagicNumber(InpMagic);
    trade.SetDeviationInPoints(InpDeviation);
    trade.SetTypeFillingBySymbol(symbol);
 
    bool ok;
+   if(isBuy) ok = trade.Buy(lot, symbol, 0, 0, 0, "Manual Basket BUY");
+   else      ok = trade.Sell(lot, symbol, 0, 0, 0, "Manual Basket SELL");
 
-   if(isBuy)
-   {
-      ok = trade.Buy(
-         lot,
-         symbol,
-         0,
-         0,
-         0,
-         "Manual Basket BUY"
-      );
-   }
-   else
-   {
-      ok = trade.Sell(
-         lot,
-         symbol,
-         0,
-         0,
-         0,
-         "Manual Basket SELL"
-      );
-   }
-
-   if(!ok)
-   {
-      Print(
-         "ORDER FAILED. retcode=",
-         trade.ResultRetcode(),
-         " desc=",
-         trade.ResultRetcodeDescription()
-      );
-   }
+   if(!ok) Print("ORDER FAILED. retcode=", trade.ResultRetcode(), " desc=", trade.ResultRetcodeDescription());
 }
 
 //====================== CLOSE BEST ==================================
 void CloseMostProfitable()
 {
-   if(closingBasket || accountClosePending)
-      return;
+   if(closingBasket || accountClosePending) return;
 
    ulong bestTicket = 0;
    double bestProfit = 0.0;
@@ -1107,14 +838,9 @@ void CloseMostProfitable()
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
       ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || !IsManagedPosition()) continue;
 
-      if(ticket == 0 || !IsManagedPosition())
-         continue;
-
-      double profit =
-         PositionGetDouble(POSITION_PROFIT) +
-         PositionGetDouble(POSITION_SWAP);
-
+      double profit = PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
       if(profit > bestProfit)
       {
          bestProfit = profit;
@@ -1122,8 +848,7 @@ void CloseMostProfitable()
       }
    }
 
-   if(bestTicket != 0 && CooldownPassed())
-      trade.PositionClose(bestTicket);
+   if(bestTicket != 0 && CooldownPassed()) trade.PositionClose(bestTicket);
 }
 
 //====================== BASKET MANAGEMENT ==========================
@@ -1141,27 +866,22 @@ void ManageBasket()
    {
       ResetTrail();
       CloseEverythingManaged();
-
       if(!HasExposure())
       {
          closingBasket = false;
          SaveData();
       }
-
       return;
    }
 
    if(CountPositions() == 0)
    {
-      if(trailActive || trailPeak != 0.0)
-         ResetTrail();
-
+      if(trailActive || trailPeak != 0.0) ResetTrail();
       return;
    }
 
    double profit = BasketProfit();
 
-   // --- NEW: Max Basket Loss Check ($30 Default) ---
    if(profit <= -InpMaxBasketLoss)
    {
       Print("Basket Max Loss Reached ($", InpMaxBasketLoss, "). Closing Basket.");
@@ -1193,14 +913,11 @@ void ManageBasket()
          {
             trailActive = false;
             trailPeak = 0.0;
-
             closingBasket = true;
             SaveData();
-
             CloseEverythingManaged();
             return;
          }
-
          return;
       }
    }
@@ -1208,99 +925,56 @@ void ManageBasket()
    {
       closingBasket = true;
       SaveData();
-
       CloseEverythingManaged();
       return;
    }
 }
 
 //====================== UI HELPERS ==================================
-void CreateLabel(
-   string name,
-   string text,
-   int x,
-   int y,
-   color clr,
-   int fontSize,
-   int corner = CORNER_LEFT_UPPER,
-   int anchor = ANCHOR_LEFT_UPPER
-)
+void CreateLabel(string name, string text, int x, int y, color clr, int fontSize, int corner = CORNER_LEFT_UPPER, int anchor = ANCHOR_LEFT_UPPER)
 {
    ObjectDelete(0, name);
    ObjectCreate(0, name, OBJ_LABEL, 0, 0, 0);
-
    ObjectSetInteger(0, name, OBJPROP_CORNER, corner);
    ObjectSetInteger(0, name, OBJPROP_ANCHOR, anchor);
    ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
    ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
    ObjectSetInteger(0, name, OBJPROP_COLOR, clr);
-
    ObjectSetString(0, name, OBJPROP_TEXT, text);
    ObjectSetString(0, name, OBJPROP_FONT, "Arial");
-
    ObjectSetInteger(0, name, OBJPROP_FONTSIZE, fontSize);
    ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
    ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
 }
 
-void CreateButton(
-   string name,
-   string caption,
-   int x,
-   int y,
-   int width,
-   int height,
-   color bg,
-   int fontSize = 10
-)
+void CreateButton(string name, string caption, int x, int y, int width, int height, color bg, int fontSize = 10)
 {
    ObjectDelete(0, name);
    ObjectCreate(0, name, OBJ_BUTTON, 0, 0, 0);
-
    ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
    ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
    ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
    ObjectSetInteger(0, name, OBJPROP_XSIZE, width);
    ObjectSetInteger(0, name, OBJPROP_YSIZE, height);
-
    ObjectSetInteger(0, name, OBJPROP_BGCOLOR, bg);
    ObjectSetInteger(0, name, OBJPROP_COLOR, clrWhite);
    ObjectSetInteger(0, name, OBJPROP_BORDER_COLOR, clrBlack);
    ObjectSetInteger(0, name, OBJPROP_FONTSIZE, fontSize);
-
    ObjectSetString(0, name, OBJPROP_TEXT, caption);
-
    ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
    ObjectSetInteger(0, name, OBJPROP_SELECTED, false);
    ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
 }
 
-void CreateRectLabel(
-   string name,
-   int x,
-   int y,
-   int width,
-   int height,
-   color bg,
-   int corner = CORNER_LEFT_UPPER
-)
+void CreateRectLabel(string name, int x, int y, int width, int height, color bg, int corner = CORNER_LEFT_UPPER)
 {
    ObjectDelete(0, name);
-   ObjectCreate(
-      0,
-      name,
-      OBJ_RECTANGLE_LABEL,
-      0,
-      0,
-      0
-   );
-
+   ObjectCreate(0, name, OBJ_RECTANGLE_LABEL, 0, 0, 0);
    ObjectSetInteger(0, name, OBJPROP_CORNER, corner);
    ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
    ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
    ObjectSetInteger(0, name, OBJPROP_XSIZE, width);
    ObjectSetInteger(0, name, OBJPROP_YSIZE, height);
-
    ObjectSetInteger(0, name, OBJPROP_BGCOLOR, bg);
    ObjectSetInteger(0, name, OBJPROP_BORDER_TYPE, BORDER_FLAT);
    ObjectSetInteger(0, name, OBJPROP_COLOR, clrGray);
@@ -1331,7 +1005,7 @@ void RedrawButtonPanel()
 
 void RedrawInfoPanel()
 {
-   int infoHeight = (infoRowHeight * 8) + 50;
+   int infoHeight = (infoRowHeight * 9) + 50; // Increased to fit News
    int infoWidth = infoPanelWidth;
 
    ObjectSetInteger(0, INFO_PANEL_BG, OBJPROP_XDISTANCE, infoPanelX);
@@ -1353,6 +1027,9 @@ void RedrawInfoPanel()
 
    ObjectSetInteger(0, LBL_STATUS, OBJPROP_XDISTANCE, x);
    ObjectSetInteger(0, LBL_STATUS, OBJPROP_YDISTANCE, y);
+
+   ObjectSetInteger(0, LBL_NEWS, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, LBL_NEWS, OBJPROP_YDISTANCE, y += infoRowHeight);
 
    ObjectSetInteger(0, LBL_BALANCE, OBJPROP_XDISTANCE, x);
    ObjectSetInteger(0, LBL_BALANCE, OBJPROP_YDISTANCE, y += infoRowHeight);
@@ -1394,60 +1071,24 @@ void RedrawHistoryPanel()
 
 void CreatePanel()
 {
-   CreateRectLabel(
-      BTN_PANEL_BG,
-      btnPanelX,
-      btnPanelY,
-      360,
-      160,
-      C'20,20,20'
-   );
+   CreateRectLabel(BTN_PANEL_BG, btnPanelX, btnPanelY, 360, 160, C'20,20,20');
 
    string lotText = DoubleToString(InpLot, VolumeDigits(ManagedSymbol()));
 
-   CreateButton(
-      BUY_BUTTON,
-      "BUY " + lotText,
-      0, 0, 165, 40,
-      clrForestGreen, 11
-   );
-
-   CreateButton(
-      SELL_BUTTON,
-      "SELL " + lotText,
-      0, 0, 165, 40,
-      clrFireBrick, 11
-   );
-
-   CreateButton(
-      CLOSEBEST_BUTTON,
-      "CLOSE BEST",
-      0, 0, 165, 35,
-      clrSteelBlue, 10
-   );
-
-   CreateButton(
-      CLOSEALL_BUTTON,
-      "CLOSE ALL ACCOUNT",
-      0, 0, 340, 40,
-      clrDarkOrange, 11
-   );
+   CreateButton(BUY_BUTTON, "BUY " + lotText, 0, 0, 165, 40, clrForestGreen, 11);
+   CreateButton(SELL_BUTTON, "SELL " + lotText, 0, 0, 165, 40, clrFireBrick, 11);
+   CreateButton(CLOSEBEST_BUTTON, "CLOSE BEST", 0, 0, 165, 35, clrSteelBlue, 10);
+   CreateButton(CLOSEALL_BUTTON, "CLOSE ALL ACCOUNT", 0, 0, 340, 40, clrDarkOrange, 11);
 
    RedrawButtonPanel();
 
-   CreateRectLabel(
-      INFO_PANEL_BG,
-      infoPanelX,
-      infoPanelY,
-      infoPanelWidth,
-      (infoRowHeight * 8) + 50,
-      C'15,15,15'
-   );
+   CreateRectLabel(INFO_PANEL_BG, infoPanelX, infoPanelY, infoPanelWidth, (infoRowHeight * 9) + 50, C'15,15,15');
 
    CreateButton(BTN_MINUS, " - ", 0, 0, 25, 25, clrGray, 12);
-   CreateButton(BTN_PLUS,  " + ", 0, 0, 25, 25, clrGray, 12);
+   CreateButton(BTN_PLUS, " + ", 0, 0, 25, 25, clrGray, 12);
 
    CreateLabel(LBL_STATUS, "Status: ACTIVE", 0, 0, clrLimeGreen, infoFontSize);
+   CreateLabel(LBL_NEWS, "News: No blocking news", 0, 0, clrLightGray, infoFontSize); // নতুন নিউজ লেবেল
    CreateLabel(LBL_BALANCE, "Balance: --", 0, 0, clrLightGray, infoFontSize);
    CreateLabel(LBL_EQUITY, "Equity: --", 0, 0, clrLightGray, infoFontSize);
    CreateLabel(LBL_FLOAT, "Floating P/L: --", 0, 0, clrYellow, infoFontSize);
@@ -1460,15 +1101,7 @@ void CreatePanel()
 
    int totalHistHeight = (histMaxItems * histRowHeight) + 20;
 
-   CreateRectLabel(
-      HIST_PANEL_BG,
-      histPanelX,
-      histPanelY,
-      histWidth,
-      totalHistHeight,
-      C'15,15,15',
-      CORNER_LEFT_UPPER
-   );
+   CreateRectLabel(HIST_PANEL_BG, histPanelX, histPanelY, histWidth, totalHistHeight, C'15,15,15', CORNER_LEFT_UPPER);
 
    for(int i = 0; i < histMaxItems; i++)
    {
@@ -1480,7 +1113,7 @@ void CreatePanel()
    ChartRedraw();
 }
 
-//====================== MTF DASHBOARD (DISPLAY ONLY) ================
+//====================== MTF DASHBOARD ===============================
 bool MTF_GetTrend(int index)
 {
    double fastBuf[], slowBuf[];
@@ -1512,7 +1145,6 @@ bool MTF_GetTrend(int index)
       mtfTrends[index].trend = 0;
       mtfTrends[index].trendColor = MTF_Color_Neutral;
    }
-
    return true;
 }
 
@@ -1520,11 +1152,9 @@ void MTF_CreateDashboard()
 {
    int x = MTF_Panel_X;
    int y = MTF_Panel_Y;
-
    int boxW = 50;
    int boxH = 16;
    int gapY = 2;
-
    int yPos = y;
 
    for(int i = 0; i < MTF_TF_COUNT; i++)
@@ -1566,31 +1196,26 @@ void MTF_CreateDashboard()
 void MTF_UpdateDashboard()
 {
    int bullCount = 0, bearCount = 0;
-
    for(int i = 0; i < MTF_TF_COUNT; i++)
    {
       if(!MTF_GetTrend(i)) continue;
-
       string boxName = MTF_OBJ_PREFIX + "BOX_" + IntegerToString(i);
       if(ObjectFind(0, boxName) >= 0)
       {
          ObjectSetInteger(0, boxName, OBJPROP_BGCOLOR, mtfTrends[i].trendColor);
       }
-
       if(mtfTrends[i].trend == 1) bullCount++;
       else if(mtfTrends[i].trend == -1) bearCount++;
    }
 
    static int lastBull = -1, lastBear = -1;
-   if(MTF_EnableAlerts && (bullCount == MTF_TF_COUNT || bearCount == MTF_TF_COUNT) &&
-      (bullCount != lastBull || bearCount != lastBear))
+   if(MTF_EnableAlerts && (bullCount == MTF_TF_COUNT || bearCount == MTF_TF_COUNT) && (bullCount != lastBull || bearCount != lastBear))
    {
       string alertMsg = (bullCount == MTF_TF_COUNT) ? "STRONG BUY" : "STRONG SELL";
       Alert(ManagedSymbol(), " - ", alertMsg);
    }
    lastBull = bullCount;
    lastBear = bearCount;
-
    ChartRedraw();
 }
 
@@ -1598,29 +1223,18 @@ void MTF_UpdateDashboard()
 void UpdateHistoryPanel()
 {
    int count = 0;
-
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
       ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || !IsManagedPosition()) continue;
 
-      if(ticket == 0 || !IsManagedPosition())
-         continue;
-
-      ENUM_POSITION_TYPE type =
-         (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
-
-      double netPL =
-         PositionGetDouble(POSITION_PROFIT) +
-         PositionGetDouble(POSITION_SWAP);
-
+      ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+      double netPL = PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
       string side = type == POSITION_TYPE_BUY ? "BUY" : "SELL";
 
       string txt = side + " " + DoubleToString(netPL, 2);
-
-      if(netPL > 0.0)
-         txt = side + " +" + DoubleToString(netPL, 2);
-      else if(netPL < 0.0)
-         txt = side + " " + DoubleToString(netPL, 2);
+      if(netPL > 0.0) txt = side + " +" + DoubleToString(netPL, 2);
+      else if(netPL < 0.0) txt = side + " " + DoubleToString(netPL, 2);
 
       color plColor = netPL > 0.0 ? clrLimeGreen : (netPL < 0.0 ? clrTomato : clrWhite);
 
@@ -1628,9 +1242,7 @@ void UpdateHistoryPanel()
       ObjectSetInteger(0, HIST_LBL[count], OBJPROP_COLOR, plColor);
 
       count++;
-
-      if(count >= histMaxItems)
-         break;
+      if(count >= histMaxItems) break;
    }
 
    for(int i = count; i < histMaxItems; i++)
@@ -1638,37 +1250,29 @@ void UpdateHistoryPanel()
       ObjectSetString(0, HIST_LBL[i], OBJPROP_TEXT, "");
       ObjectSetInteger(0, HIST_LBL[i], OBJPROP_COLOR, clrWhite);
    }
-
    ChartRedraw();
 }
 
 void UpdatePanel()
 {
-   if(ObjectFind(0, LBL_STATUS) < 0)
-      return;
+   if(ObjectFind(0, LBL_STATUS) < 0) return;
 
    string status = "ACTIVE";
    color statusColor = clrLimeGreen;
 
-   if(DailyLocked())
-   {
-      status = "DAILY LOCKED";
-      statusColor = clrOrange;
-   }
-
-   if(accountClosePending)
-   {
-      status = "CLOSING ALL...";
-      statusColor = clrRed;
-   }
-   else if(closingBasket)
-   {
-      status = "CLOSING BASKET...";
-      statusColor = clrYellow;
-   }
+   if(DailyLocked()) { status = "DAILY LOCKED"; statusColor = clrOrange; }
+   if(accountClosePending) { status = "CLOSING ALL..."; statusColor = clrRed; }
+   else if(closingBasket) { status = "CLOSING BASKET..."; statusColor = clrYellow; }
 
    ObjectSetString(0, LBL_STATUS, OBJPROP_TEXT, "Status: " + status);
    ObjectSetInteger(0, LBL_STATUS, OBJPROP_COLOR, statusColor);
+
+   // Update News Label
+   string newsStr;
+   color newsClr;
+   GetNewsDisplayInfo(newsStr, newsClr);
+   ObjectSetString(0, LBL_NEWS, OBJPROP_TEXT, newsStr);
+   ObjectSetInteger(0, LBL_NEWS, OBJPROP_COLOR, newsClr);
 
    double balance = AccountInfoDouble(ACCOUNT_BALANCE);
    double equity = AccountInfoDouble(ACCOUNT_EQUITY);
@@ -1677,47 +1281,26 @@ void UpdatePanel()
    ObjectSetString(0, LBL_BALANCE, OBJPROP_TEXT, "Balance: " + curr + " " + DoubleToString(balance, 2));
    ObjectSetString(0, LBL_EQUITY, OBJPROP_TEXT, "Equity: " + curr + " " + DoubleToString(equity, 2));
 
-   double buyLot = 0.0;
-   double sellLot = 0.0;
-   double buyValue = 0.0;
-   double sellValue = 0.0;
-   double floating = 0.0;
-
-   int buyCount = 0;
-   int sellCount = 0;
+   double buyLot = 0.0, sellLot = 0.0, buyValue = 0.0, sellValue = 0.0, floating = 0.0;
+   int buyCount = 0, sellCount = 0;
 
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
       ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || !IsManagedPosition()) continue;
 
-      if(ticket == 0 || !IsManagedPosition())
-         continue;
-
-      ENUM_POSITION_TYPE type =
-         (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
-
+      ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
       double vol = PositionGetDouble(POSITION_VOLUME);
       double open = PositionGetDouble(POSITION_PRICE_OPEN);
 
       floating += PositionGetDouble(POSITION_PROFIT);
       floating += PositionGetDouble(POSITION_SWAP);
 
-      if(type == POSITION_TYPE_BUY)
-      {
-         buyLot += vol;
-         buyValue += vol * open;
-         buyCount++;
-      }
-      else if(type == POSITION_TYPE_SELL)
-      {
-         sellLot += vol;
-         sellValue += vol * open;
-         sellCount++;
-      }
+      if(type == POSITION_TYPE_BUY) { buyLot += vol; buyValue += vol * open; buyCount++; }
+      else if(type == POSITION_TYPE_SELL) { sellLot += vol; sellValue += vol * open; sellCount++; }
    }
 
    color floatColor = floating >= 0.0 ? clrLimeGreen : clrTomato;
-
    ObjectSetString(0, LBL_FLOAT, OBJPROP_TEXT, "Managed Floating P/L: " + curr + " " + DoubleToString(floating, 2));
    ObjectSetInteger(0, LBL_FLOAT, OBJPROP_COLOR, floatColor);
 
@@ -1729,7 +1312,7 @@ void UpdatePanel()
    ObjectSetString(0, LBL_AVGBUY, OBJPROP_TEXT, "Average BUY Price: " + avgBuy);
    ObjectSetString(0, LBL_AVGSELL, OBJPROP_TEXT, "Average SELL Price: " + avgSell);
 
-   ObjectSetString(0, LBL_DAILY, OBJPROP_TEXT, "Daily P/L: " + curr + " " + DoubleToString(dailyRealizedPL, 2) + " | Baskets: " + IntegerToString(dailyBasketsCount) + "/" + IntegerToString(InpMaxBasketsPerDay));
+   ObjectSetString(0, LBL_DAILY, OBJPROP_TEXT, "Daily P/L: " + curr + " " + DoubleToString(dailyRealizedPL, 2) + " | Loss Baskets: " + IntegerToString(dailyLosingBasketsCount) + "/" + IntegerToString(InpMaxLosingBasketsPerDay));
 
    UpdateHistoryPanel();
 }
@@ -1738,14 +1321,13 @@ void UpdatePanel()
 int OnInit()
 {
    string symbol = ManagedSymbol();
-
-   if(!SymbolSelect(symbol, true))
-      return INIT_FAILED;
+   if(!SymbolSelect(symbol, true)) return INIT_FAILED;
 
    prefix = "MBM_" + IntegerToString((long)AccountInfoInteger(ACCOUNT_LOGIN)) + "_" + symbol + "_" + IntegerToString((long)InpMagic);
 
    gvDay = prefix + "_DAY";
    gvBasketsCount = prefix + "_BASKETS";
+   gvLoss = prefix + "_LOSING_BASKETS";
    gvClose = prefix + "_CLOSE";
    gvAccountClose = prefix + "_ACCOUNT_CLOSE";
    gvTrailActive = prefix + "_TRAIL_ACTIVE";
@@ -1777,12 +1359,13 @@ int OnInit()
    }
 
    LoadData();
-   
-   // Check if basket closed while EA was offline
+
    if(GlobalVariableCheck(gvJournalID) && JournalBasketID() != "" && CountPositions() == 0)
    {
+      double offlineBasketNet = GlobalVariableGet(gvJournalProfit);
       Journal_WriteSummary();
       dailyBasketsCount++;
+      if(offlineBasketNet < 0.0) dailyLosingBasketsCount++;
       SaveData();
    }
 
@@ -1819,18 +1402,6 @@ void OnTick()
 
 void OnTimer()
 {
-   if(
-      closeAllConfirmTime != 0 &&
-      GetTickCount64() - closeAllConfirmTime >= 3000
-   )
-   {
-      closeAllConfirmTime = 0;
-
-      ObjectSetInteger(0, CLOSEALL_BUTTON, OBJPROP_STATE, false);
-      ObjectSetInteger(0, CLOSEALL_BUTTON, OBJPROP_BGCOLOR, clrDarkOrange);
-      ObjectSetString(0, CLOSEALL_BUTTON, OBJPROP_TEXT, "CLOSE ALL ACCOUNT");
-   }
-
    RecalculateDailyStats();
    ManageBasket();
    UpdatePanel();
@@ -1838,70 +1409,58 @@ void OnTimer()
 }
 
 //====================== TRADE TRANSACTION ===========================
-void OnTradeTransaction(
-   const MqlTradeTransaction &trans,
-   const MqlTradeRequest &request,
-   const MqlTradeResult &result
-)
+void OnTradeTransaction(const MqlTradeTransaction &trans, const MqlTradeRequest &request, const MqlTradeResult &result)
 {
-   if(trans.type != TRADE_TRANSACTION_DEAL_ADD || trans.deal == 0)
-      return;
-
-   if(!HistoryDealSelect(trans.deal))
-      return;
+   if(trans.type != TRADE_TRANSACTION_DEAL_ADD || trans.deal == 0) return;
+   if(!HistoryDealSelect(trans.deal)) return;
 
    string sym = HistoryDealGetString(trans.deal, DEAL_SYMBOL);
    long mag = HistoryDealGetInteger(trans.deal, DEAL_MAGIC);
 
-   if(sym != ManagedSymbol())
-      return;
+   if(sym != ManagedSymbol()) return;
+   if(mag != InpMagic && mag != 0) return;
 
-   if(mag != InpMagic && mag != 0)
-      return;
+   long entry = HistoryDealGetInteger(trans.deal, DEAL_ENTRY);
+   ulong positionID = (ulong)HistoryDealGetInteger(trans.deal, DEAL_POSITION_ID);
 
-   //================ Journal Tracking =================
-   if(mag == InpMagic)
+   bool isManagedOpen = (mag == InpMagic && (entry == DEAL_ENTRY_IN || entry == DEAL_ENTRY_INOUT));
+   bool isManagedClose = ((mag == InpMagic || mag == 0) && IsManagedPositionID(positionID) && (entry == DEAL_ENTRY_OUT || entry == DEAL_ENTRY_INOUT));
+
+   if(isManagedOpen)
    {
-      long entry = HistoryDealGetInteger(trans.deal, DEAL_ENTRY);
-
-      if(entry == DEAL_ENTRY_IN)
+      if(JournalBasketID() == "")
       {
-         if(JournalBasketID() == "")
-         {
-            GlobalVariableSet(gvJournalID, (double)trans.deal);
-            GlobalVariableSet(gvJournalOrders, 0.0);
-            GlobalVariableSet(gvJournalLots, 0.0);
-            GlobalVariableSet(gvJournalProfit, 0.0);
-
-            long dealType = HistoryDealGetInteger(trans.deal, DEAL_TYPE);
-            GlobalVariableSet(gvJournalType, dealType == DEAL_TYPE_BUY ? 1.0 : -1.0);
-         }
-      }
-
-      if(entry == DEAL_ENTRY_OUT)
-      {
-         Journal_WriteDetail(trans.deal);
-
-         int curOrders = (int)GlobalVariableGet(gvJournalOrders) + 1;
-         double curLots = GlobalVariableGet(gvJournalLots) + HistoryDealGetDouble(trans.deal, DEAL_VOLUME);
-         double curProfit = GlobalVariableGet(gvJournalProfit) +
-            HistoryDealGetDouble(trans.deal, DEAL_PROFIT) +
-            HistoryDealGetDouble(trans.deal, DEAL_SWAP) +
-            HistoryDealGetDouble(trans.deal, DEAL_COMMISSION);
-
-         GlobalVariableSet(gvJournalOrders, (double)curOrders);
-         GlobalVariableSet(gvJournalLots, curLots);
-         GlobalVariableSet(gvJournalProfit, curProfit);
+         GlobalVariableSet(gvJournalID, (double)trans.deal);
+         GlobalVariableSet(gvJournalOrders, 0.0);
+         GlobalVariableSet(gvJournalLots, 0.0);
+         GlobalVariableSet(gvJournalProfit, 0.0);
+         long dealType = HistoryDealGetInteger(trans.deal, DEAL_TYPE);
+         GlobalVariableSet(gvJournalType, dealType == DEAL_TYPE_BUY ? 1.0 : -1.0);
       }
    }
 
-   // Basket সম্পূর্ণ বন্ধ হলে Summary লেখা হবে এবং Basket Count বাড়বে
+   if(isManagedClose)
+   {
+      Journal_WriteDetail(trans.deal);
+
+      int curOrders = (int)GlobalVariableGet(gvJournalOrders) + 1;
+      double curLots = GlobalVariableGet(gvJournalLots) + HistoryDealGetDouble(trans.deal, DEAL_VOLUME);
+      double curProfit = GlobalVariableGet(gvJournalProfit) + HistoryDealGetDouble(trans.deal, DEAL_PROFIT) +
+                         HistoryDealGetDouble(trans.deal, DEAL_SWAP) + HistoryDealGetDouble(trans.deal, DEAL_COMMISSION) + HistoryDealGetDouble(trans.deal, DEAL_FEE);
+
+      GlobalVariableSet(gvJournalOrders, (double)curOrders);
+      GlobalVariableSet(gvJournalLots, curLots);
+      GlobalVariableSet(gvJournalProfit, curProfit);
+   }
+
    if(CountPositions() == 0)
    {
       if(JournalBasketID() != "")
       {
+         double basketNet = GlobalVariableGet(gvJournalProfit);
          Journal_WriteSummary();
          dailyBasketsCount++;
+         if(basketNet < 0.0) dailyLosingBasketsCount++;
          SaveData();
       }
    }
@@ -1912,12 +1471,7 @@ void OnTradeTransaction(
 }
 
 //====================== CHART EVENTS ================================
-void OnChartEvent(
-   const int id,
-   const long &lparam,
-   const double &dparam,
-   const string &sparam
-)
+void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)
 {
    if(id == CHARTEVENT_OBJECT_DRAG)
    {
@@ -1939,7 +1493,6 @@ void OnChartEvent(
          histPanelY = (int)ObjectGetInteger(0, HIST_PANEL_BG, OBJPROP_YDISTANCE);
          RedrawHistoryPanel();
       }
-
       ChartRedraw();
       return;
    }
@@ -1964,75 +1517,46 @@ void OnChartEvent(
       else if(sparam == BTN_PLUS)
       {
          ObjectSetInteger(0, BTN_PLUS, OBJPROP_STATE, false);
-
          if(infoFontSize < 16)
          {
-            int oldH = (infoRowHeight * 8) + 50;
+            int oldH = (infoRowHeight * 9) + 50;
             int oldW = infoPanelWidth;
-
             infoFontSize++;
             infoRowHeight += 2;
             infoPanelWidth += 20;
-
-            int newH = (infoRowHeight * 8) + 50;
+            int newH = (infoRowHeight * 9) + 50;
             int newW = infoPanelWidth;
-
             infoPanelX -= (newW - oldW) / 2;
             infoPanelY -= (newH - oldH) / 2;
-
             RedrawInfoPanel();
          }
       }
       else if(sparam == BTN_MINUS)
       {
          ObjectSetInteger(0, BTN_MINUS, OBJPROP_STATE, false);
-
          if(infoFontSize > 8)
          {
-            int oldH = (infoRowHeight * 8) + 50;
+            int oldH = (infoRowHeight * 9) + 50;
             int oldW = infoPanelWidth;
-
             infoFontSize--;
             infoRowHeight -= 2;
             infoPanelWidth -= 20;
-
-            int newH = (infoRowHeight * 8) + 50;
+            int newH = (infoRowHeight * 9) + 50;
             int newW = infoPanelWidth;
-
             infoPanelX -= (newW - oldW) / 2;
             infoPanelY -= (newH - oldH) / 2;
-
             RedrawInfoPanel();
          }
       }
       else if(sparam == CLOSEALL_BUTTON)
       {
-         ulong now = GetTickCount64();
-
-         if(now - closeAllConfirmTime < 3000)
-         {
-            ObjectSetInteger(0, CLOSEALL_BUTTON, OBJPROP_STATE, false);
-            ObjectSetInteger(0, CLOSEALL_BUTTON, OBJPROP_BGCOLOR, clrDarkOrange);
-            ObjectSetString(0, CLOSEALL_BUTTON, OBJPROP_TEXT, "CLOSE ALL ACCOUNT");
-
-            accountClosePending = true;
-            closingBasket = false;
-
-            ResetTrail();
-            SaveData();
-
-            ProcessAccountCloseAll();
-
-            closeAllConfirmTime = 0;
-         }
-         else
-         {
-            ObjectSetInteger(0, CLOSEALL_BUTTON, OBJPROP_STATE, false);
-            ObjectSetInteger(0, CLOSEALL_BUTTON, OBJPROP_BGCOLOR, clrRed);
-            ObjectSetString(0, CLOSEALL_BUTTON, OBJPROP_TEXT, "CONFIRM CLOSE ALL?");
-
-            closeAllConfirmTime = now;
-         }
+         // এক ক্লিকেই সম্পূর্ণ ক্লোজ
+         ObjectSetInteger(0, CLOSEALL_BUTTON, OBJPROP_STATE, false);
+         accountClosePending = true;
+         closingBasket = false;
+         ResetTrail();
+         SaveData();
+         ProcessAccountCloseAll();
       }
 
       ChartRedraw();
