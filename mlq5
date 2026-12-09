@@ -1,9 +1,9 @@
-//| Martingale_Manually_Trade_v3.40.mq5                              |
-//| Manual Basket Manager - Perfect Commission & Smooth Drag Fix     |
+//| Martingale_Manually_Trade_v3.41.mq5                              |
+//| Manual Basket Manager - News Countdown Timer                     |
 //+------------------------------------------------------------------+
 #property strict
-#property version   "3.40"
-#property description "Manual Basket Manager - Perfect Commission & Smooth Drag Fix"
+#property version   "3.41"
+#property description "Manual Basket Manager - News Countdown Timer & Perfect UI"
 
 #include <Trade/Trade.mqh>
 CTrade trade;
@@ -189,8 +189,6 @@ double BasketNetProfit()
       if(ticket == 0 || !IsManagedPosition()) continue;
       
       totalProfit += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
-      
-      // কমিশন ২ বার বাদ দেওয়া হচ্ছে (ওপেন + ক্লোজ)
       totalCommission += (GetPositionEntryCommission(ticket) * 2.0); 
    }
    return (totalProfit - totalCommission);
@@ -221,7 +219,7 @@ void GetNewsDisplayInfo(string &newsText, color &newsColor)
 
    datetime now = TimeTradeServer();
    datetime from = now - (InpNewsMinutesAfter * 60);
-   datetime to   = now + (24 * 3600);
+   datetime to   = now + (24 * 3600); // Look 24 hours ahead
 
    MqlCalendarValue values[];
    int total = CalendarValueHistory(values, from, to);
@@ -235,29 +233,61 @@ void GetNewsDisplayInfo(string &newsText, color &newsColor)
 
    datetime nearestTime = 0;
    bool isBlocked = false;
+   string nearestEventName = "";
+   string nearestImpStr = "";
 
    for(int i = 0; i < ArraySize(values); i++)
    {
       MqlCalendarEvent event;
       if(!CalendarEventById(values[i].event_id, event)) continue;
       if((int)event.importance < InpMinNewsImportance) continue;
+      
       MqlCalendarCountry country;
       if(!CalendarCountryById(event.country_id, country)) continue;
       if(country.currency != baseCur && country.currency != quoteCur) continue;
 
       datetime newsTime = values[i].time;
-      if(newsTime >= now - (InpNewsMinutesAfter * 60) && newsTime <= now + (InpNewsMinutesBefore * 60)) isBlocked = true;
 
+      // Blocking window check
+      if(newsTime >= now - (InpNewsMinutesAfter * 60) && newsTime <= now + (InpNewsMinutesBefore * 60))
+      {
+         isBlocked = true;
+      }
+
+      // Find the nearest upcoming/current news
       if(newsTime >= now - (InpNewsMinutesAfter * 60) && (nearestTime == 0 || newsTime < nearestTime))
       {
          nearestTime = newsTime;
-         string impStr = "Low";
-         if((int)event.importance == 2) impStr = "Medium";
-         if((int)event.importance >= 3) impStr = "High";
-         newsText = StringFormat("News: %s | %s | %s", event.name, country.currency, impStr);
+         nearestEventName = event.name;
+         nearestImpStr = "Low";
+         if((int)event.importance == 2) nearestImpStr = "Med";
+         if((int)event.importance >= 3) nearestImpStr = "High";
       }
    }
-   if(isBlocked) newsColor = clrOrangeRed;
+
+   if(nearestTime > 0)
+   {
+      // Calculate time difference in minutes
+      int diffMins = (int)((nearestTime - now) / 60);
+      
+      if(isBlocked)
+      {
+         // If news is currently active, calculate remaining block time
+         int unlockMins = (int)((nearestTime + (InpNewsMinutesAfter * 60) - now) / 60);
+         if(unlockMins < 0) unlockMins = 0;
+         newsText = StringFormat("BLOCKED! Unlocks in %dm | %s", unlockMins, nearestEventName);
+         newsColor = clrOrangeRed;
+      }
+      else
+      {
+         // If news is upcoming, show countdown
+         if(diffMins >= 0)
+         {
+            newsText = StringFormat("News: %s | %s | In %dm", nearestEventName, nearestImpStr, diffMins);
+            newsColor = clrLightGray;
+         }
+      }
+   }
 }
 
 bool IsNewsTimeBlocked()
@@ -679,8 +709,8 @@ void CreateRectLabel(string name, int x, int y, int width, int height, color bg,
    ObjectSetInteger(0, name, OBJPROP_COLOR, clrGray); ObjectSetInteger(0, name, OBJPROP_WIDTH, 1);
    ObjectSetInteger(0, name, OBJPROP_BACK, false); 
    ObjectSetInteger(0, name, OBJPROP_SELECTABLE, true); 
-   ObjectSetInteger(0, name, OBJPROP_SELECTED, true); // এটি true করা হয়েছে ড্র্যাগ ঠিক করার জন্য
-   ObjectSetInteger(0, name, OBJPROP_HIDDEN, false);  // এটি false করা হয়েছে ড্র্যাগ ঠিক করার জন্য
+   ObjectSetInteger(0, name, OBJPROP_SELECTED, true); 
+   ObjectSetInteger(0, name, OBJPROP_HIDDEN, false);  
 }
 
 //====================== UI CREATION & REDRAW ========================
@@ -693,12 +723,11 @@ void RedrawButtonPanel()
    ObjectSetInteger(0, CLOSEBEST_BUTTON, OBJPROP_XDISTANCE, btnPanelX + 10); ObjectSetInteger(0, CLOSEBEST_BUTTON, OBJPROP_YDISTANCE, btnPanelY + 60);
    ObjectSetInteger(0, CLOSEALL_BUTTON, OBJPROP_XDISTANCE, btnPanelX + 185); ObjectSetInteger(0, CLOSEALL_BUTTON, OBJPROP_YDISTANCE, btnPanelY + 60);
 
-   // লম্বা বক্সের পজিশন
    ObjectSetInteger(0, LBL_DAILY_BG, OBJPROP_XDISTANCE, btnPanelX + 10);
    ObjectSetInteger(0, LBL_DAILY_BG, OBJPROP_YDISTANCE, btnPanelY + 105);
    
-   ObjectSetInteger(0, LBL_DAILY_TEXT, OBJPROP_XDISTANCE, btnPanelX + 10 + 170); // Center X (Width 340/2)
-   ObjectSetInteger(0, LBL_DAILY_TEXT, OBJPROP_YDISTANCE, btnPanelY + 116);      // Center Y (105 + 22/2)
+   ObjectSetInteger(0, LBL_DAILY_TEXT, OBJPROP_XDISTANCE, btnPanelX + 10 + 170); 
+   ObjectSetInteger(0, LBL_DAILY_TEXT, OBJPROP_YDISTANCE, btnPanelY + 116);      
 }
 
 void RedrawInfoPanel()
@@ -739,7 +768,6 @@ void CreatePanel()
    CreateButton(CLOSEBEST_BUTTON, "CLOSE BEST (0.00) ★", 0, 0, 165, 40, C'25, 118, 210', C'80, 160, 255', 11);
    CreateButton(CLOSEALL_BUTTON, "CLOSE ALL (0.00) ✖", 0, 0, 165, 40, C'230, 81, 0', C'255, 140, 0', 11);
    
-   // লম্বা বক্স তৈরি (ব্যাকগ্রাউন্ড এবং টেক্সট)
    CreateRectLabel(LBL_DAILY_BG, btnPanelX + 10, btnPanelY + 105, 340, 22, clrDimGray);
    CreateLabel(LBL_DAILY_TEXT, "Daily P/L: 0.00 | Max Loss: -40.00", btnPanelX + 180, btnPanelY + 116, clrWhite, 9, CORNER_LEFT_UPPER, ANCHOR_CENTER);
 
@@ -798,7 +826,6 @@ void UpdateButtonsDynamic()
       ObjectSetInteger(0, CLOSEALL_BUTTON, OBJPROP_BORDER_COLOR, C'255, 80, 80');
    }
 
-   // Daily P/L লম্বা বক্স আপডেট
    double currentDailyPL = dailyRealizedPL + netTotal;
    string dailyText = StringFormat("Daily P/L: %s%.2f %s | Max Loss: -%.2f", (currentDailyPL >= 0 ? "+" : ""), currentDailyPL, curr, InpMaxDailyLoss);
    ObjectSetString(0, LBL_DAILY_TEXT, OBJPROP_TEXT, dailyText);
@@ -1078,39 +1105,18 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
 {
    if(id == CHARTEVENT_OBJECT_DRAG)
    {
-      // যদি মেইন প্যানেলের খালি জায়গায় ধরে টানা হয়
-      if(sparam == BTN_PANEL_BG) 
-      { 
-         btnPanelX = (int)ObjectGetInteger(0, BTN_PANEL_BG, OBJPROP_XDISTANCE); 
-         btnPanelY = (int)ObjectGetInteger(0, BTN_PANEL_BG, OBJPROP_YDISTANCE); 
-         RedrawButtonPanel(); 
-      }
-      // যদি ডেইলি P/L বক্সের ওপর ধরে টানা হয় (এটি এখন পুরো প্যানেলকে সরাবে)
+      if(sparam == BTN_PANEL_BG) { btnPanelX = (int)ObjectGetInteger(0, BTN_PANEL_BG, OBJPROP_XDISTANCE); btnPanelY = (int)ObjectGetInteger(0, BTN_PANEL_BG, OBJPROP_YDISTANCE); RedrawButtonPanel(); }
       else if(sparam == LBL_DAILY_BG)
       {
          int newX = (int)ObjectGetInteger(0, LBL_DAILY_BG, OBJPROP_XDISTANCE);
          int newY = (int)ObjectGetInteger(0, LBL_DAILY_BG, OBJPROP_YDISTANCE);
-         
-         // যেহেতু বক্সটি btnPanelX + 10 এবং btnPanelY + 105 তে থাকে
          btnPanelX = newX - 10;
          btnPanelY = newY - 105;
-         
          RedrawButtonPanel();
       }
-      else if(sparam == INFO_PANEL_BG) 
-      { 
-         infoPanelX = (int)ObjectGetInteger(0, INFO_PANEL_BG, OBJPROP_XDISTANCE); 
-         infoPanelY = (int)ObjectGetInteger(0, INFO_PANEL_BG, OBJPROP_YDISTANCE); 
-         RedrawInfoPanel(); 
-      }
-      else if(sparam == HIST_PANEL_BG) 
-      { 
-         histPanelX = (int)ObjectGetInteger(0, HIST_PANEL_BG, OBJPROP_XDISTANCE); 
-         histPanelY = (int)ObjectGetInteger(0, HIST_PANEL_BG, OBJPROP_YDISTANCE); 
-         RedrawHistoryPanel(); 
-      }
-      ChartRedraw(); 
-      return;
+      else if(sparam == INFO_PANEL_BG) { infoPanelX = (int)ObjectGetInteger(0, INFO_PANEL_BG, OBJPROP_XDISTANCE); infoPanelY = (int)ObjectGetInteger(0, INFO_PANEL_BG, OBJPROP_YDISTANCE); RedrawInfoPanel(); }
+      else if(sparam == HIST_PANEL_BG) { histPanelX = (int)ObjectGetInteger(0, HIST_PANEL_BG, OBJPROP_XDISTANCE); histPanelY = (int)ObjectGetInteger(0, HIST_PANEL_BG, OBJPROP_YDISTANCE); RedrawHistoryPanel(); }
+      ChartRedraw(); return;
    }
 
    if(id == CHARTEVENT_OBJECT_CLICK)
