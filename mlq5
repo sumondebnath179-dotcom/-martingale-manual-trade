@@ -1,9 +1,9 @@
-//| Martingale_Manually_Trade_v3.35.mq5                              |
-//| Manual Basket Manager - Side-by-Side Close Buttons               |
+//| Martingale_Manually_Trade_v3.36.mq5                              |
+//| Manual Basket Manager - Moved Daily P/L Label to Button Panel    |
 //+------------------------------------------------------------------+
 #property strict
-#property version   "3.35"
-#property description "Manual Basket Manager - Dynamic Buttons & Side-by-Side Close"
+#property version   "3.36"
+#property description "Manual Basket Manager - Dynamic Buttons & Moved Daily P/L"
 
 #include <Trade/Trade.mqh>
 CTrade trade;
@@ -113,7 +113,7 @@ string LBL_BALANCE      = "MBM_BALANCE";
 string LBL_EQUITY       = "MBM_EQUITY";
 string LBL_AVGBUY       = "MBM_AVGBUY";
 string LBL_AVGSELL      = "MBM_AVGSELL";
-string LBL_DAILY        = "MBM_DAILY";
+string LBL_DAILY_BTN    = "MBM_DAILY_BTN"; // নতুন ছোট লেবেল বাটনের নিচে
 string HIST_LBL[20];
 
 //====================== MTF DASHBOARD VARIABLES =====================
@@ -590,6 +590,8 @@ void ManageBasket()
    if(CountPositions() == 0) { if(trailActive || trailPeak != 0.0) ResetTrail(); return; }
 
    double profit = BasketProfit();
+   
+   // বাস্কেট লস ২০ ডলার চেক
    if(profit <= -InpMaxBasketLoss)
    {
       Print("Basket Max Loss Reached ($", InpMaxBasketLoss, "). Closing Basket.");
@@ -655,14 +657,17 @@ void RedrawButtonPanel()
    ObjectSetInteger(0, BUY_BUTTON, OBJPROP_XDISTANCE, btnPanelX + 10); ObjectSetInteger(0, BUY_BUTTON, OBJPROP_YDISTANCE, btnPanelY + 10);
    ObjectSetInteger(0, SELL_BUTTON, OBJPROP_XDISTANCE, btnPanelX + 185); ObjectSetInteger(0, SELL_BUTTON, OBJPROP_YDISTANCE, btnPanelY + 10);
    
-   // নতুন পজিশন: CLOSE BEST এবং CLOSE ALL পাশাপাশি
    ObjectSetInteger(0, CLOSEBEST_BUTTON, OBJPROP_XDISTANCE, btnPanelX + 10); ObjectSetInteger(0, CLOSEBEST_BUTTON, OBJPROP_YDISTANCE, btnPanelY + 60);
    ObjectSetInteger(0, CLOSEALL_BUTTON, OBJPROP_XDISTANCE, btnPanelX + 185); ObjectSetInteger(0, CLOSEALL_BUTTON, OBJPROP_YDISTANCE, btnPanelY + 60);
+
+   // ডেইলি লেবেলের পজিশন আপডেট
+   ObjectSetInteger(0, LBL_DAILY_BTN, OBJPROP_XDISTANCE, btnPanelX + 10);
+   ObjectSetInteger(0, LBL_DAILY_BTN, OBJPROP_YDISTANCE, btnPanelY + 105);
 }
 
 void RedrawInfoPanel()
 {
-   int infoHeight = (infoRowHeight * 7) + 50; 
+   int infoHeight = (infoRowHeight * 6) + 40; // হাইট কমানো হয়েছে যেহেতু ডেইলি লেবেল বাদ দেওয়া হয়েছে
    int infoWidth = infoPanelWidth;
    ObjectSetInteger(0, INFO_PANEL_BG, OBJPROP_XDISTANCE, infoPanelX); ObjectSetInteger(0, INFO_PANEL_BG, OBJPROP_YDISTANCE, infoPanelY);
    ObjectSetInteger(0, INFO_PANEL_BG, OBJPROP_XSIZE, infoWidth); ObjectSetInteger(0, INFO_PANEL_BG, OBJPROP_YSIZE, infoHeight);
@@ -678,7 +683,6 @@ void RedrawInfoPanel()
    ObjectSetInteger(0, LBL_EQUITY, OBJPROP_XDISTANCE, x); ObjectSetInteger(0, LBL_EQUITY, OBJPROP_YDISTANCE, y += infoRowHeight);
    ObjectSetInteger(0, LBL_AVGBUY, OBJPROP_XDISTANCE, x); ObjectSetInteger(0, LBL_AVGBUY, OBJPROP_YDISTANCE, y += infoRowHeight + 5);
    ObjectSetInteger(0, LBL_AVGSELL, OBJPROP_XDISTANCE, x); ObjectSetInteger(0, LBL_AVGSELL, OBJPROP_YDISTANCE, y += infoRowHeight);
-   ObjectSetInteger(0, LBL_DAILY, OBJPROP_XDISTANCE, x); ObjectSetInteger(0, LBL_DAILY, OBJPROP_YDISTANCE, y += infoRowHeight + 5);
 }
 
 void RedrawHistoryPanel()
@@ -690,20 +694,23 @@ void RedrawHistoryPanel()
 
 void CreatePanel()
 {
-   // Height reduced from 160 to 115 to fit the side-by-side buttons
-   CreateRectLabel(BTN_PANEL_BG, btnPanelX, btnPanelY, 360, 115, C'25,25,25');
+   // হাইট ১২৫ করা হয়েছে ছোট লেবেল বসানোর জন্য
+   CreateRectLabel(BTN_PANEL_BG, btnPanelX, btnPanelY, 360, 125, C'25,25,25');
    string lotText = DoubleToString(InpLot, VolumeDigits(ManagedSymbol()));
 
    CreateButton(BUY_BUTTON, "BUY (0) " + lotText + " ▲", 0, 0, 165, 42, C'0, 200, 83', C'0, 255, 120', 12);
    CreateButton(SELL_BUTTON, "SELL (0) " + lotText + " ▼", 0, 0, 165, 42, C'211, 47, 47', C'255, 80, 80', 12);
    
-   // Close buttons side by side
    CreateButton(CLOSEBEST_BUTTON, "CLOSE BEST (0.00) ★", 0, 0, 165, 40, C'25, 118, 210', C'80, 160, 255', 11);
    CreateButton(CLOSEALL_BUTTON, "CLOSE ALL (0.00) ✖", 0, 0, 165, 40, C'230, 81, 0', C'255, 140, 0', 11);
+   
+   // নতুন ছোট লেবেল বাটনের নিচে
+   CreateLabel(LBL_DAILY_BTN, "Daily P/L: 0.00 | Max Loss: -40.00", btnPanelX + 10, btnPanelY + 105, clrLightGray, 9);
 
    RedrawButtonPanel();
 
-   CreateRectLabel(INFO_PANEL_BG, infoPanelX, infoPanelY, infoPanelWidth, (infoRowHeight * 7) + 50, C'15,15,15');
+   // ইনফো প্যানেল হাইট কমানো হয়েছে
+   CreateRectLabel(INFO_PANEL_BG, infoPanelX, infoPanelY, infoPanelWidth, (infoRowHeight * 6) + 40, C'15,15,15');
    CreateButton(BTN_MINUS, " - ", 0, 0, 25, 25, clrDimGray, clrGray, 12);
    CreateButton(BTN_PLUS, " + ", 0, 0, 25, 25, clrDimGray, clrGray, 12);
 
@@ -713,7 +720,6 @@ void CreatePanel()
    CreateLabel(LBL_EQUITY, "Equity: --", 0, 0, clrLightGray, infoFontSize);
    CreateLabel(LBL_AVGBUY, "Average BUY Price: --", 0, 0, clrLightGray, infoFontSize);
    CreateLabel(LBL_AVGSELL, "Average SELL Price: --", 0, 0, clrLightGray, infoFontSize);
-   CreateLabel(LBL_DAILY, "Daily P/L / Max Loss: --", 0, 0, clrLightGray, infoFontSize);
    RedrawInfoPanel();
 
    int totalHistHeight = (histMaxItems * histRowHeight) + 20;
@@ -758,6 +764,12 @@ void UpdateButtonsDynamic()
       ObjectSetInteger(0, CLOSEALL_BUTTON, OBJPROP_BGCOLOR, C'211, 47, 47'); // Red for Loss
       ObjectSetInteger(0, CLOSEALL_BUTTON, OBJPROP_BORDER_COLOR, C'255, 80, 80');
    }
+
+   // Update Daily P/L Button Label
+   double currentDailyPL = dailyRealizedPL + BasketProfit();
+   string dailyText = StringFormat("Daily P/L: %s%.2f %s | Max Loss: -%.2f", (currentDailyPL >= 0 ? "+" : ""), currentDailyPL, curr, InpMaxDailyLoss);
+   ObjectSetString(0, LBL_DAILY_BTN, OBJPROP_TEXT, dailyText);
+   ObjectSetInteger(0, LBL_DAILY_BTN, OBJPROP_COLOR, currentDailyPL >= 0.0 ? clrLimeGreen : clrTomato);
 
    if(isLocked)
    {
@@ -924,11 +936,6 @@ void UpdatePanel()
    string avgSell = sellLot > 0.0 ? DoubleToString(sellValue / sellLot, PriceDigits(ManagedSymbol())) : "--";
    ObjectSetString(0, LBL_AVGBUY, OBJPROP_TEXT, "Average BUY Price: " + avgBuy);
    ObjectSetString(0, LBL_AVGSELL, OBJPROP_TEXT, "Average SELL Price: " + avgSell);
-   
-   double currentDailyPL = dailyRealizedPL + BasketProfit();
-   string dailyText = StringFormat("Daily P/L: %s%.2f %s | Max Loss: -%.2f", (currentDailyPL >= 0 ? "+" : ""), currentDailyPL, curr, InpMaxDailyLoss);
-   ObjectSetString(0, LBL_DAILY, OBJPROP_TEXT, dailyText);
-   ObjectSetInteger(0, LBL_DAILY, OBJPROP_COLOR, currentDailyPL >= 0.0 ? clrLimeGreen : clrTomato);
 
    UpdateHistoryPanel();
    UpdateButtonsDynamic();
@@ -1039,12 +1046,12 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       else if(sparam == BTN_PLUS)
       {
          ObjectSetInteger(0, BTN_PLUS, OBJPROP_STATE, false);
-         if(infoFontSize < 16) { int oldH = (infoRowHeight * 7) + 50; int oldW = infoPanelWidth; infoFontSize++; infoRowHeight += 2; infoPanelWidth += 20; infoPanelX -= (infoPanelWidth - oldW) / 2; infoPanelY -= ((infoRowHeight * 7) + 50 - oldH) / 2; RedrawInfoPanel(); }
+         if(infoFontSize < 16) { int oldH = (infoRowHeight * 6) + 40; int oldW = infoPanelWidth; infoFontSize++; infoRowHeight += 2; infoPanelWidth += 20; infoPanelX -= (infoPanelWidth - oldW) / 2; infoPanelY -= ((infoRowHeight * 6) + 40 - oldH) / 2; RedrawInfoPanel(); }
       }
       else if(sparam == BTN_MINUS)
       {
          ObjectSetInteger(0, BTN_MINUS, OBJPROP_STATE, false);
-         if(infoFontSize > 8) { int oldH = (infoRowHeight * 7) + 50; int oldW = infoPanelWidth; infoFontSize--; infoRowHeight -= 2; infoPanelWidth -= 20; infoPanelX -= (infoPanelWidth - oldW) / 2; infoPanelY -= ((infoRowHeight * 7) + 50 - oldH) / 2; RedrawInfoPanel(); }
+         if(infoFontSize > 8) { int oldH = (infoRowHeight * 6) + 40; int oldW = infoPanelWidth; infoFontSize--; infoRowHeight -= 2; infoPanelWidth -= 20; infoPanelX -= (infoPanelWidth - oldW) / 2; infoPanelY -= ((infoRowHeight * 6) + 40 - oldH) / 2; RedrawInfoPanel(); }
       }
       else if(sparam == CLOSEALL_BUTTON)
       {
