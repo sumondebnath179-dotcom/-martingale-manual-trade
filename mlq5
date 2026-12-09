@@ -1,9 +1,9 @@
-//| Martingale_Manually_Trade_v3.36.mq5                              |
-//| Manual Basket Manager - Moved Daily P/L Label to Button Panel    |
+//| Martingale_Manually_Trade_v3.40.mq5                              |
+//| Manual Basket Manager - Perfect Commission & Smooth Drag Fix     |
 //+------------------------------------------------------------------+
 #property strict
-#property version   "3.36"
-#property description "Manual Basket Manager - Dynamic Buttons & Moved Daily P/L"
+#property version   "3.40"
+#property description "Manual Basket Manager - Perfect Commission & Smooth Drag Fix"
 
 #include <Trade/Trade.mqh>
 CTrade trade;
@@ -113,7 +113,8 @@ string LBL_BALANCE      = "MBM_BALANCE";
 string LBL_EQUITY       = "MBM_EQUITY";
 string LBL_AVGBUY       = "MBM_AVGBUY";
 string LBL_AVGSELL      = "MBM_AVGSELL";
-string LBL_DAILY_BTN    = "MBM_DAILY_BTN"; // নতুন ছোট লেবেল বাটনের নিচে
+string LBL_DAILY_BG     = "MBM_DAILY_BG";   
+string LBL_DAILY_TEXT   = "MBM_DAILY_TEXT"; 
 string HIST_LBL[20];
 
 //====================== MTF DASHBOARD VARIABLES =====================
@@ -156,6 +157,59 @@ bool CooldownPassed()
    if(lastActionTick != 0 && now - lastActionTick < (ulong)InpClickCooldownMs) return false;
    lastActionTick = now;
    return true;
+}
+
+//====================== EXACT NET PROFIT & COMMISSION ===============
+double GetPositionEntryCommission(ulong pos_ticket)
+{
+   double comm = 0.0;
+   if(HistorySelectByPosition(pos_ticket))
+   {
+      int deals = HistoryDealsTotal();
+      for(int i=0; i<deals; i++)
+      {
+         ulong deal = HistoryDealGetTicket(i);
+         if(HistoryDealGetInteger(deal, DEAL_ENTRY) == DEAL_ENTRY_IN)
+         {
+            comm += MathAbs(HistoryDealGetDouble(deal, DEAL_COMMISSION));
+         }
+      }
+   }
+   return comm;
+}
+
+double BasketNetProfit() 
+{
+   double totalProfit = 0.0;
+   double totalCommission = 0.0;
+   
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || !IsManagedPosition()) continue;
+      
+      totalProfit += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
+      
+      // কমিশন ২ বার বাদ দেওয়া হচ্ছে (ওপেন + ক্লোজ)
+      totalCommission += (GetPositionEntryCommission(ticket) * 2.0); 
+   }
+   return (totalProfit - totalCommission);
+}
+
+double GetBestNetProfit()
+{
+   double bestProfit = 0.0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || !IsManagedPosition()) continue;
+      
+      double comm = GetPositionEntryCommission(ticket) * 2.0;
+      double net = (PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP)) - comm;
+      
+      if(net > bestProfit) bestProfit = net;
+   }
+   return bestProfit;
 }
 
 //====================== NEWS FILTER LOGIC ===========================
@@ -391,35 +445,9 @@ int GetBasketDirection()
    return 0;
 }
 
-double BasketProfit()
-{
-   double total = 0.0;
-   for(int i = PositionsTotal() - 1; i >= 0; i--)
-   {
-      ulong ticket = PositionGetTicket(i);
-      if(ticket == 0 || !IsManagedPosition()) continue;
-      total += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
-   }
-   return total;
-}
-
-double GetBestProfit()
-{
-   double bestProfit = 0.0;
-   for(int i = PositionsTotal() - 1; i >= 0; i--)
-   {
-      ulong ticket = PositionGetTicket(i);
-      if(ticket == 0 || !IsManagedPosition()) continue;
-      double profit = PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
-      if(profit > bestProfit) bestProfit = profit;
-   }
-   return bestProfit;
-}
-
-// ডেইলি লস লজিক (Realized + Floating)
 bool DailyLocked() 
 { 
-   return ((dailyRealizedPL + BasketProfit()) <= -InpMaxDailyLoss); 
+   return ((dailyRealizedPL + BasketNetProfit()) <= -InpMaxDailyLoss); 
 }
 
 //====================== DAILY STATS =================================
@@ -553,13 +581,17 @@ void OpenTrade(const bool isBuy)
 void CloseMostProfitable()
 {
    if(closingBasket || accountClosePending) return;
-   ulong bestTicket = 0; double bestProfit = 0.0;
+   ulong bestTicket = 0; double bestNetProfit = -999999.0;
+   
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
       ulong ticket = PositionGetTicket(i);
       if(ticket == 0 || !IsManagedPosition()) continue;
-      double profit = PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
-      if(profit > bestProfit) { bestProfit = profit; bestTicket = ticket; }
+      
+      double comm = GetPositionEntryCommission(ticket) * 2.0;
+      double net = (PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP)) - comm;
+      
+      if(net > bestNetProfit) { bestNetProfit = net; bestTicket = ticket; }
    }
    if(bestTicket != 0 && CooldownPassed()) trade.PositionClose(bestTicket);
 }
@@ -589,9 +621,8 @@ void ManageBasket()
 
    if(CountPositions() == 0) { if(trailActive || trailPeak != 0.0) ResetTrail(); return; }
 
-   double profit = BasketProfit();
+   double profit = BasketNetProfit();
    
-   // বাস্কেট লস ২০ ডলার চেক
    if(profit <= -InpMaxBasketLoss)
    {
       Print("Basket Max Loss Reached ($", InpMaxBasketLoss, "). Closing Basket.");
@@ -645,9 +676,11 @@ void CreateRectLabel(string name, int x, int y, int width, int height, color bg,
    ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x); ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
    ObjectSetInteger(0, name, OBJPROP_XSIZE, width); ObjectSetInteger(0, name, OBJPROP_YSIZE, height);
    ObjectSetInteger(0, name, OBJPROP_BGCOLOR, bg); ObjectSetInteger(0, name, OBJPROP_BORDER_TYPE, BORDER_FLAT);
-   ObjectSetInteger(0, name, OBJPROP_COLOR, clrGray); ObjectSetInteger(0, name, OBJPROP_WIDTH, 2);
-   ObjectSetInteger(0, name, OBJPROP_BACK, false); ObjectSetInteger(0, name, OBJPROP_SELECTABLE, true);
-   ObjectSetInteger(0, name, OBJPROP_SELECTED, true);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, clrGray); ObjectSetInteger(0, name, OBJPROP_WIDTH, 1);
+   ObjectSetInteger(0, name, OBJPROP_BACK, false); 
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, true); 
+   ObjectSetInteger(0, name, OBJPROP_SELECTED, true); // এটি true করা হয়েছে ড্র্যাগ ঠিক করার জন্য
+   ObjectSetInteger(0, name, OBJPROP_HIDDEN, false);  // এটি false করা হয়েছে ড্র্যাগ ঠিক করার জন্য
 }
 
 //====================== UI CREATION & REDRAW ========================
@@ -660,14 +693,17 @@ void RedrawButtonPanel()
    ObjectSetInteger(0, CLOSEBEST_BUTTON, OBJPROP_XDISTANCE, btnPanelX + 10); ObjectSetInteger(0, CLOSEBEST_BUTTON, OBJPROP_YDISTANCE, btnPanelY + 60);
    ObjectSetInteger(0, CLOSEALL_BUTTON, OBJPROP_XDISTANCE, btnPanelX + 185); ObjectSetInteger(0, CLOSEALL_BUTTON, OBJPROP_YDISTANCE, btnPanelY + 60);
 
-   // ডেইলি লেবেলের পজিশন আপডেট
-   ObjectSetInteger(0, LBL_DAILY_BTN, OBJPROP_XDISTANCE, btnPanelX + 10);
-   ObjectSetInteger(0, LBL_DAILY_BTN, OBJPROP_YDISTANCE, btnPanelY + 105);
+   // লম্বা বক্সের পজিশন
+   ObjectSetInteger(0, LBL_DAILY_BG, OBJPROP_XDISTANCE, btnPanelX + 10);
+   ObjectSetInteger(0, LBL_DAILY_BG, OBJPROP_YDISTANCE, btnPanelY + 105);
+   
+   ObjectSetInteger(0, LBL_DAILY_TEXT, OBJPROP_XDISTANCE, btnPanelX + 10 + 170); // Center X (Width 340/2)
+   ObjectSetInteger(0, LBL_DAILY_TEXT, OBJPROP_YDISTANCE, btnPanelY + 116);      // Center Y (105 + 22/2)
 }
 
 void RedrawInfoPanel()
 {
-   int infoHeight = (infoRowHeight * 6) + 40; // হাইট কমানো হয়েছে যেহেতু ডেইলি লেবেল বাদ দেওয়া হয়েছে
+   int infoHeight = (infoRowHeight * 6) + 40; 
    int infoWidth = infoPanelWidth;
    ObjectSetInteger(0, INFO_PANEL_BG, OBJPROP_XDISTANCE, infoPanelX); ObjectSetInteger(0, INFO_PANEL_BG, OBJPROP_YDISTANCE, infoPanelY);
    ObjectSetInteger(0, INFO_PANEL_BG, OBJPROP_XSIZE, infoWidth); ObjectSetInteger(0, INFO_PANEL_BG, OBJPROP_YSIZE, infoHeight);
@@ -694,8 +730,7 @@ void RedrawHistoryPanel()
 
 void CreatePanel()
 {
-   // হাইট ১২৫ করা হয়েছে ছোট লেবেল বসানোর জন্য
-   CreateRectLabel(BTN_PANEL_BG, btnPanelX, btnPanelY, 360, 125, C'25,25,25');
+   CreateRectLabel(BTN_PANEL_BG, btnPanelX, btnPanelY, 360, 135, C'25,25,25');
    string lotText = DoubleToString(InpLot, VolumeDigits(ManagedSymbol()));
 
    CreateButton(BUY_BUTTON, "BUY (0) " + lotText + " ▲", 0, 0, 165, 42, C'0, 200, 83', C'0, 255, 120', 12);
@@ -704,12 +739,12 @@ void CreatePanel()
    CreateButton(CLOSEBEST_BUTTON, "CLOSE BEST (0.00) ★", 0, 0, 165, 40, C'25, 118, 210', C'80, 160, 255', 11);
    CreateButton(CLOSEALL_BUTTON, "CLOSE ALL (0.00) ✖", 0, 0, 165, 40, C'230, 81, 0', C'255, 140, 0', 11);
    
-   // নতুন ছোট লেবেল বাটনের নিচে
-   CreateLabel(LBL_DAILY_BTN, "Daily P/L: 0.00 | Max Loss: -40.00", btnPanelX + 10, btnPanelY + 105, clrLightGray, 9);
+   // লম্বা বক্স তৈরি (ব্যাকগ্রাউন্ড এবং টেক্সট)
+   CreateRectLabel(LBL_DAILY_BG, btnPanelX + 10, btnPanelY + 105, 340, 22, clrDimGray);
+   CreateLabel(LBL_DAILY_TEXT, "Daily P/L: 0.00 | Max Loss: -40.00", btnPanelX + 180, btnPanelY + 116, clrWhite, 9, CORNER_LEFT_UPPER, ANCHOR_CENTER);
 
    RedrawButtonPanel();
 
-   // ইনফো প্যানেল হাইট কমানো হয়েছে
    CreateRectLabel(INFO_PANEL_BG, infoPanelX, infoPanelY, infoPanelWidth, (infoRowHeight * 6) + 40, C'15,15,15');
    CreateButton(BTN_MINUS, " - ", 0, 0, 25, 25, clrDimGray, clrGray, 12);
    CreateButton(BTN_PLUS, " + ", 0, 0, 25, 25, clrDimGray, clrGray, 12);
@@ -742,34 +777,42 @@ void UpdateButtonsDynamic()
    int posCount = CountPositions();
    string curr = AccountCurrency();
 
-   // Update CLOSE BEST Button (Show Best Profit)
-   double bestProfit = GetBestProfit();
-   string bestStr = StringFormat("%.2f", bestProfit);
-   if(bestProfit > 0) bestStr = "+" + bestStr;
+   double netBest = GetBestNetProfit();
+   string bestStr = StringFormat("%.2f", netBest);
+   if(netBest > 0) bestStr = "+" + bestStr;
    ObjectSetString(0, CLOSEBEST_BUTTON, OBJPROP_TEXT, "CLOSE BEST (" + bestStr + ") ★");
 
-   // Update CLOSE ALL Button (Show Floating P/L and change Color)
-   double floatingPL = BasketProfit();
-   string plStr = StringFormat("%.2f", floatingPL);
-   if(floatingPL > 0) plStr = "+" + plStr;
+   double netTotal = BasketNetProfit();
+   string plStr = StringFormat("%.2f", netTotal);
+   if(netTotal > 0) plStr = "+" + plStr;
    ObjectSetString(0, CLOSEALL_BUTTON, OBJPROP_TEXT, "CLOSE ALL (" + plStr + ") ✖");
    
-   if(floatingPL >= 0)
+   if(netTotal >= 0)
    {
-      ObjectSetInteger(0, CLOSEALL_BUTTON, OBJPROP_BGCOLOR, C'0, 200, 83'); // Green for Profit
+      ObjectSetInteger(0, CLOSEALL_BUTTON, OBJPROP_BGCOLOR, C'0, 200, 83');
       ObjectSetInteger(0, CLOSEALL_BUTTON, OBJPROP_BORDER_COLOR, C'0, 255, 120');
    }
    else
    {
-      ObjectSetInteger(0, CLOSEALL_BUTTON, OBJPROP_BGCOLOR, C'211, 47, 47'); // Red for Loss
+      ObjectSetInteger(0, CLOSEALL_BUTTON, OBJPROP_BGCOLOR, C'211, 47, 47');
       ObjectSetInteger(0, CLOSEALL_BUTTON, OBJPROP_BORDER_COLOR, C'255, 80, 80');
    }
 
-   // Update Daily P/L Button Label
-   double currentDailyPL = dailyRealizedPL + BasketProfit();
+   // Daily P/L লম্বা বক্স আপডেট
+   double currentDailyPL = dailyRealizedPL + netTotal;
    string dailyText = StringFormat("Daily P/L: %s%.2f %s | Max Loss: -%.2f", (currentDailyPL >= 0 ? "+" : ""), currentDailyPL, curr, InpMaxDailyLoss);
-   ObjectSetString(0, LBL_DAILY_BTN, OBJPROP_TEXT, dailyText);
-   ObjectSetInteger(0, LBL_DAILY_BTN, OBJPROP_COLOR, currentDailyPL >= 0.0 ? clrLimeGreen : clrTomato);
+   ObjectSetString(0, LBL_DAILY_TEXT, OBJPROP_TEXT, dailyText);
+   
+   if(currentDailyPL >= 0)
+   {
+      ObjectSetInteger(0, LBL_DAILY_BG, OBJPROP_BGCOLOR, C'0, 200, 83');
+      ObjectSetInteger(0, LBL_DAILY_BG, OBJPROP_COLOR, C'0, 255, 120');
+   }
+   else
+   {
+      ObjectSetInteger(0, LBL_DAILY_BG, OBJPROP_BGCOLOR, C'211, 47, 47');
+      ObjectSetInteger(0, LBL_DAILY_BG, OBJPROP_COLOR, C'255, 80, 80');
+   }
 
    if(isLocked)
    {
@@ -894,7 +937,10 @@ void UpdateHistoryPanel()
    {
       ulong ticket = PositionGetTicket(i); if(ticket == 0 || !IsManagedPosition()) continue;
       ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
-      double netPL = PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
+      
+      double comm = GetPositionEntryCommission(ticket) * 2.0;
+      double netPL = (PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP)) - comm;
+      
       string side = type == POSITION_TYPE_BUY ? "BUY" : "SELL";
       string txt = side + " " + DoubleToString(netPL, 2);
       if(netPL > 0.0) txt = side + " +" + DoubleToString(netPL, 2);
@@ -1032,10 +1078,39 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
 {
    if(id == CHARTEVENT_OBJECT_DRAG)
    {
-      if(sparam == BTN_PANEL_BG) { btnPanelX = (int)ObjectGetInteger(0, BTN_PANEL_BG, OBJPROP_XDISTANCE); btnPanelY = (int)ObjectGetInteger(0, BTN_PANEL_BG, OBJPROP_YDISTANCE); RedrawButtonPanel(); }
-      else if(sparam == INFO_PANEL_BG) { infoPanelX = (int)ObjectGetInteger(0, INFO_PANEL_BG, OBJPROP_XDISTANCE); infoPanelY = (int)ObjectGetInteger(0, INFO_PANEL_BG, OBJPROP_YDISTANCE); RedrawInfoPanel(); }
-      else if(sparam == HIST_PANEL_BG) { histPanelX = (int)ObjectGetInteger(0, HIST_PANEL_BG, OBJPROP_XDISTANCE); histPanelY = (int)ObjectGetInteger(0, HIST_PANEL_BG, OBJPROP_YDISTANCE); RedrawHistoryPanel(); }
-      ChartRedraw(); return;
+      // যদি মেইন প্যানেলের খালি জায়গায় ধরে টানা হয়
+      if(sparam == BTN_PANEL_BG) 
+      { 
+         btnPanelX = (int)ObjectGetInteger(0, BTN_PANEL_BG, OBJPROP_XDISTANCE); 
+         btnPanelY = (int)ObjectGetInteger(0, BTN_PANEL_BG, OBJPROP_YDISTANCE); 
+         RedrawButtonPanel(); 
+      }
+      // যদি ডেইলি P/L বক্সের ওপর ধরে টানা হয় (এটি এখন পুরো প্যানেলকে সরাবে)
+      else if(sparam == LBL_DAILY_BG)
+      {
+         int newX = (int)ObjectGetInteger(0, LBL_DAILY_BG, OBJPROP_XDISTANCE);
+         int newY = (int)ObjectGetInteger(0, LBL_DAILY_BG, OBJPROP_YDISTANCE);
+         
+         // যেহেতু বক্সটি btnPanelX + 10 এবং btnPanelY + 105 তে থাকে
+         btnPanelX = newX - 10;
+         btnPanelY = newY - 105;
+         
+         RedrawButtonPanel();
+      }
+      else if(sparam == INFO_PANEL_BG) 
+      { 
+         infoPanelX = (int)ObjectGetInteger(0, INFO_PANEL_BG, OBJPROP_XDISTANCE); 
+         infoPanelY = (int)ObjectGetInteger(0, INFO_PANEL_BG, OBJPROP_YDISTANCE); 
+         RedrawInfoPanel(); 
+      }
+      else if(sparam == HIST_PANEL_BG) 
+      { 
+         histPanelX = (int)ObjectGetInteger(0, HIST_PANEL_BG, OBJPROP_XDISTANCE); 
+         histPanelY = (int)ObjectGetInteger(0, HIST_PANEL_BG, OBJPROP_YDISTANCE); 
+         RedrawHistoryPanel(); 
+      }
+      ChartRedraw(); 
+      return;
    }
 
    if(id == CHARTEVENT_OBJECT_CLICK)
