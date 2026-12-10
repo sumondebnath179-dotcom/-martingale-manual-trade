@@ -12,17 +12,17 @@ CTrade trade;
 input group "=== BASKET SETTINGS ==="
 input double InpLot             = 0.01;
 input double InpBasketTP        = 20.0;
-input double InpMaxBasketLoss   = 20.0; // Max Loss Per Basket in USD
+input double InpMaxBasketLoss   = 15.0; // Max Loss Per Basket in USD
 
 input group "=== TRAILING BASKET TP ==="
 input bool   InpUseTrailing     = true;
 input double InpTrailDistance   = 5.0;
 
 input group "=== DAILY SETTINGS ==="
-input double InpMaxDailyLoss    = 40.0; // Max Daily Loss in USD (Realized + Floating)
+input double InpMaxDailyLoss    = 30.0; // Max Daily Loss in USD (Realized + Floating)
 
 input group "=== TRADE LIMIT ==="
-input int    InpMaxTrades       = 5;
+input int    InpMaxTrades       = 3;
 
 input group "=== CLICK PROTECTION ==="
 input int    InpClickCooldownMs = 1000;
