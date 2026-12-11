@@ -1,5 +1,3 @@
-
-//+------------------------------------------------------------------+
 //| Manual Basket Manager - News Countdown Timer                     |
 //| Version 3.42 - Improved MTF EMA Data Validation                  |
 //+------------------------------------------------------------------+
@@ -67,6 +65,50 @@ input color  MTF_Color_Text      = clrWhite;
 input int    MTF_FontSize        = 9;
 input string MTF_FontName        = "Arial Bold";
 input bool   MTF_EnableAlerts    = true;
+
+//====================== ADX MTF PANEL SETTINGS (DISPLAY ONLY) =======
+input group "========== ADX SETTINGS =========="
+input int    ADX_Period          = 14;
+input double Main_Threshold      = 20.0;   // H1 / H4 / D1
+input double M15_Threshold       = 22.0;
+input double M5_Threshold        = 20.0;
+input double Min_DI_Difference   = 3.0;
+input bool   Require_ADX_Rising  = true;
+
+input group "========== ALERT SETTINGS =========="
+input bool   Alert_On_Agree      = false;
+input int    Min_TF_Agree        = 4;
+input bool   Alert_Popup         = true;
+input bool   Alert_Push          = false;
+
+input group "========== PANEL POSITION =========="
+input ENUM_BASE_CORNER Panel_Corner = CORNER_LEFT_UPPER; // EMA ড্যাশবোর্ডের পাশে
+input int    Panel_X             = 65;                   // EMA ড্যাশবোর্ডের ডানপাশে
+input int    Panel_Y             = 20;
+input int    Panel_Width         = 100;
+input int    Panel_Height        = 10;
+input int    Panel_Gap           = 1;
+
+input group "========== PANEL COLORS =========="
+input color  Glass_Color         = C'25,38,58';
+input color  Buy_Row_Color       = C'15,85,45';
+input color  Sell_Row_Color      = C'110,30,35';
+input color  Border_Color        = C'100,125,150';
+input color  Shadow_Color        = C'8,12,22';
+
+input color  Buy_Color           = clrWhite;
+input color  Sell_Color          = clrWhite;
+input color  Wait_Color          = clrSilver;
+input color  Rising_Color        = clrLimeGreen;
+input color  Falling_Color       = clrOrange;
+
+input group "========== DISPLAY SETTINGS =========="
+input bool   Show_ADX_Value      = true;
+input bool   Show_DI_Difference  = true;
+input bool   Show_ADX_Trend      = true;
+input int    Font_Size           = 7;
+input string Panel_Font          = "Arial";
+input int    Update_Seconds      = 1;   // এখন ব্যবহৃত হয় না; EA-এর InpCheckSeconds টাইমার ব্যবহার হয়
 
 //====================== GLOBAL VARIABLES ============================
 string prefix;
@@ -152,6 +194,48 @@ struct MTFTrendInfo
 };
 
 MTFTrendInfo mtfTrends[MTF_TF_COUNT];
+
+//====================== ADX PANEL VARIABLES =========================
+#define ADX_TF_COUNT 5
+
+ENUM_TIMEFRAMES ADX_TF[ADX_TF_COUNT] =
+{
+   PERIOD_M5,
+   PERIOD_M15,
+   PERIOD_H1,
+   PERIOD_H4,
+   PERIOD_D1
+};
+
+string ADX_TF_Name[ADX_TF_COUNT] =
+{
+   "M5", "M15", "H1", "H4", "D1"
+};
+
+int      ADX_Handle[ADX_TF_COUNT];
+datetime ADX_LastBar[ADX_TF_COUNT];
+bool     ADX_Ready[ADX_TF_COUNT];
+int      ADX_SigState[ADX_TF_COUNT];
+
+const string ADX_OBJ_PREFIX = "ADX_ADV_GLASS_";
+
+int g_Font;
+int g_Width;
+int g_Height;
+int g_MinBars;
+int g_MinAgree;
+
+int g_ColTF;
+int g_ColADX;
+int g_ColDI;
+int g_ColTrend;
+int g_ColSig;
+
+int g_LastW = 0;
+int g_LastH = 0;
+
+bool g_AlertArmed = false;
+int  g_LastDir = 0;
 
 //====================== BASIC HELPERS ===============================
 string ManagedSymbol()
@@ -2312,6 +2396,670 @@ void MTF_UpdateDashboard()
    ChartRedraw();
 }
 
+//====================== ADX MTF PANEL (DISPLAY ONLY) ================
+
+string ADX_Obj(string type, int index)
+{
+   return ADX_OBJ_PREFIX + type + "_" + IntegerToString(index);
+}
+
+double ADX_GetThreshold(int i)
+{
+   if(i == 0)
+      return M5_Threshold;
+
+   if(i == 1)
+      return M15_Threshold;
+
+   return Main_Threshold;
+}
+
+// ADX row background EMA ড্যাশবোর্ডের রঙের সঙ্গে মিলিয়ে:
+// BUY = Bullish রং, SELL = Bearish রং, WAIT = Neutral রং
+color ADX_GetRowBackground(int state)
+{
+   if(state > 0)
+      return MTF_Color_Bullish;
+
+   if(state < 0)
+      return MTF_Color_Bearish;
+
+   return MTF_Color_Neutral;
+}
+
+color ADX_GetRowTextColor(int state)
+{
+   if(state > 0)
+      return Buy_Color;
+
+   if(state < 0)
+      return Sell_Color;
+
+   return clrWhite;
+}
+
+void ADX_GetOrigin(int &ox, int &oy)
+{
+   int cw = (int)ChartGetInteger(0, CHART_WIDTH_IN_PIXELS);
+   int ch = (int)ChartGetInteger(0, CHART_HEIGHT_IN_PIXELS);
+
+   int totalH =
+      ADX_TF_COUNT * g_Height +
+      (ADX_TF_COUNT - 1) * Panel_Gap;
+
+   bool right =
+      (Panel_Corner == CORNER_RIGHT_UPPER ||
+       Panel_Corner == CORNER_RIGHT_LOWER);
+
+   bool lower =
+      (Panel_Corner == CORNER_LEFT_LOWER ||
+       Panel_Corner == CORNER_RIGHT_LOWER);
+
+   ox = right ? cw - Panel_X - g_Width : Panel_X;
+   oy = lower ? ch - Panel_Y - totalH : Panel_Y;
+
+   if(ox < 0)
+      ox = 0;
+
+   if(oy < 0)
+      oy = 0;
+}
+
+bool ADX_SetRect(
+   string name,
+   int x,
+   int y,
+   int w,
+   int h,
+   color bg,
+   ENUM_BORDER_TYPE border
+)
+{
+   if(ObjectFind(0, name) < 0)
+   {
+      if(!ObjectCreate(0, name, OBJ_RECTANGLE_LABEL, 0, 0, 0))
+      {
+         Print("ObjectCreate failed: ", name,
+               " Error: ", GetLastError());
+         return false;
+      }
+   }
+
+   ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
+
+   ObjectSetInteger(0, name, OBJPROP_XSIZE, w);
+   ObjectSetInteger(0, name, OBJPROP_YSIZE, h);
+
+   ObjectSetInteger(0, name, OBJPROP_BGCOLOR, bg);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, Border_Color);
+   ObjectSetInteger(0, name, OBJPROP_BORDER_TYPE, border);
+
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, name, OBJPROP_SELECTED, false);
+   ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+   ObjectSetInteger(0, name, OBJPROP_BACK, false);
+
+   return true;
+}
+
+bool ADX_SetLabel(
+   string name,
+   int x,
+   int y,
+   string defText,
+   color defClr
+)
+{
+   if(ObjectFind(0, name) < 0)
+   {
+      if(!ObjectCreate(0, name, OBJ_LABEL, 0, 0, 0))
+      {
+         Print("ObjectCreate failed: ", name,
+               " Error: ", GetLastError());
+         return false;
+      }
+
+      ObjectSetString(0, name, OBJPROP_TEXT, defText);
+      ObjectSetInteger(0, name, OBJPROP_COLOR, defClr);
+   }
+
+   ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+   ObjectSetInteger(0, name, OBJPROP_ANCHOR, ANCHOR_LEFT);
+
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
+
+   ObjectSetInteger(0, name, OBJPROP_FONTSIZE, g_Font);
+   ObjectSetString(0, name, OBJPROP_FONT, Panel_Font);
+
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, name, OBJPROP_SELECTED, false);
+   ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+
+   return true;
+}
+
+void ADX_UpdateLabel(
+   string type,
+   int index,
+   string text,
+   color clr
+)
+{
+   string name = ADX_Obj(type, index);
+
+   if(ObjectFind(0, name) < 0)
+      return;
+
+   ObjectSetString(0, name, OBJPROP_TEXT, text);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, clr);
+}
+
+void ADX_UpdateRowBackground(int i, int state)
+{
+   string name = ADX_Obj("BG", i);
+
+   if(ObjectFind(0, name) < 0)
+      return;
+
+   ObjectSetInteger(
+      0,
+      name,
+      OBJPROP_BGCOLOR,
+      ADX_GetRowBackground(state)
+   );
+
+   ObjectSetInteger(
+      0,
+      name,
+      OBJPROP_COLOR,
+      ADX_GetRowBackground(state)
+   );
+}
+
+void ADX_LayoutAll()
+{
+   int ox, oy;
+   ADX_GetOrigin(ox, oy);
+
+   for(int r = 0; r < ADX_TF_COUNT; r++)
+   {
+      int y = oy + r * (g_Height + Panel_Gap);
+      int cy = y + g_Height / 2;
+
+      ADX_SetRect(
+         ADX_Obj("SH", r),
+         ox + 2,
+         y + 2,
+         g_Width,
+         g_Height,
+         Shadow_Color,
+         BORDER_FLAT
+      );
+
+      ADX_SetRect(
+         ADX_Obj("BG", r),
+         ox,
+         y,
+         g_Width,
+         g_Height,
+         ADX_GetRowBackground(ADX_SigState[r]),
+         BORDER_FLAT
+      );
+
+      color textColor = ADX_GetRowTextColor(ADX_SigState[r]);
+
+      ADX_SetLabel(
+         ADX_Obj("TF", r),
+         ox + g_ColTF,
+         cy,
+         ADX_TF_Name[r],
+         textColor
+      );
+
+      ADX_SetLabel(
+         ADX_Obj("ADX", r),
+         ox + g_ColADX,
+         cy,
+         "ADX --",
+         textColor
+      );
+
+      ADX_SetLabel(
+         ADX_Obj("DIFF", r),
+         ox + g_ColDI,
+         cy,
+         "DI --",
+         textColor
+      );
+
+      ADX_SetLabel(
+         ADX_Obj("TRD", r),
+         ox + g_ColTrend,
+         cy,
+         "--",
+         Wait_Color
+      );
+
+      ADX_SetLabel(
+         ADX_Obj("SIG", r),
+         ox + g_ColSig,
+         cy,
+         "WAIT",
+         Wait_Color
+      );
+   }
+
+   g_LastW = (int)ChartGetInteger(0, CHART_WIDTH_IN_PIXELS);
+   g_LastH = (int)ChartGetInteger(0, CHART_HEIGHT_IN_PIXELS);
+}
+
+void ADX_SetLoadingRow(int i, string adxText)
+{
+   ADX_UpdateLabel("ADX", i, adxText, Wait_Color);
+   ADX_UpdateLabel("DIFF", i, "--", Wait_Color);
+   ADX_UpdateLabel("TRD", i, "--", Wait_Color);
+   ADX_UpdateLabel("SIG", i, "WAIT", Wait_Color);
+
+   ADX_SigState[i] = 0;
+
+   ADX_UpdateRowBackground(i, 0);
+}
+
+bool ADX_UpdateTF(int i)
+{
+   if(ADX_Handle[i] == INVALID_HANDLE)
+   {
+      bool wasReady = ADX_Ready[i];
+
+      ADX_Ready[i] = false;
+      ADX_SetLoadingRow(i, "ADX ERR");
+
+      return wasReady;
+   }
+
+   datetime barTime = iTime(_Symbol, ADX_TF[i], 0);
+
+   // Use closed candle data.
+   if(ADX_Ready[i] && barTime == ADX_LastBar[i])
+      return false;
+
+   // Read each ADX candle separately.
+   double adxNow[1];
+   double adxPrev[1];
+   double pdi[1];
+   double mdi[1];
+
+   bool ok =
+      (
+         barTime > 0 &&
+         BarsCalculated(ADX_Handle[i]) >= g_MinBars &&
+
+         CopyBuffer(ADX_Handle[i], 0, 1, 1, adxNow) == 1 &&
+         CopyBuffer(ADX_Handle[i], 0, 2, 1, adxPrev) == 1 &&
+         CopyBuffer(ADX_Handle[i], 1, 1, 1, pdi) == 1 &&
+         CopyBuffer(ADX_Handle[i], 2, 1, 1, mdi) == 1
+      );
+
+   if(ok)
+   {
+      ok =
+         (
+            adxNow[0] != EMPTY_VALUE &&
+            adxPrev[0] != EMPTY_VALUE &&
+            pdi[0] != EMPTY_VALUE &&
+            mdi[0] != EMPTY_VALUE &&
+
+            MathIsValidNumber(adxNow[0]) &&
+            MathIsValidNumber(adxPrev[0]) &&
+            MathIsValidNumber(pdi[0]) &&
+            MathIsValidNumber(mdi[0])
+         );
+   }
+
+   if(!ok)
+   {
+      bool wasReady = ADX_Ready[i];
+
+      ADX_Ready[i] = false;
+      ADX_SetLoadingRow(i, "LOADING");
+
+      return wasReady;
+   }
+
+   // Current and previous closed candle.
+   double currentADX = adxNow[0];
+   double previousADX = adxPrev[0];
+
+   double diDiff = MathAbs(pdi[0] - mdi[0]);
+
+   bool rising = (currentADX > previousADX);
+   bool falling = (currentADX < previousADX);
+
+   bool enoughADX = (currentADX >= ADX_GetThreshold(i));
+   bool enoughDI = (diDiff >= Min_DI_Difference);
+   bool trendOK = (!Require_ADX_Rising || rising);
+
+   int state = 0;
+
+   string signal = "WAIT";
+   color signalColor = Wait_Color;
+
+   //================ SIGNAL LOGIC =================
+
+   if(enoughADX && enoughDI && trendOK)
+   {
+      if(pdi[0] > mdi[0])
+      {
+         state = 1;
+         signal = "BUY";
+         signalColor = Buy_Color;
+      }
+      else if(mdi[0] > pdi[0])
+      {
+         state = -1;
+         signal = "SELL";
+         signalColor = Sell_Color;
+      }
+   }
+
+   //================ ADX TREND ====================
+
+   string trend = "FLAT";
+   color trendColor = Wait_Color;
+
+   if(rising)
+   {
+      trend = "RISING";
+      trendColor = Rising_Color;
+   }
+   else if(falling)
+   {
+      trend = "FALLING";
+      trendColor = Falling_Color;
+   }
+
+   //================ DISPLAY ======================
+
+   color rowTextColor = ADX_GetRowTextColor(state);
+
+   ADX_UpdateLabel(
+      "ADX",
+      i,
+      Show_ADX_Value
+      ? "ADX " + DoubleToString(currentADX, 1)
+      : "",
+      rowTextColor
+   );
+
+   ADX_UpdateLabel(
+      "DIFF",
+      i,
+      Show_DI_Difference
+      ? "DI " + DoubleToString(diDiff, 1)
+      : "",
+      rowTextColor
+   );
+
+   ADX_UpdateLabel(
+      "TRD",
+      i,
+      Show_ADX_Trend ? trend : "",
+      trendColor
+   );
+
+   ADX_UpdateLabel(
+      "SIG",
+      i,
+      signal,
+      signalColor
+   );
+
+   // Change complete row background.
+   ADX_UpdateRowBackground(i, state);
+
+   ADX_SigState[i] = state;
+   ADX_LastBar[i] = barTime;
+   ADX_Ready[i] = true;
+
+   return true;
+}
+
+void ADX_SendSignalAlert(int dir, int count)
+{
+   string direction = (dir > 0 ? "BUY" : "SELL");
+
+   string msg =
+      _Symbol +
+      " ADX MTF: " +
+      direction +
+      " | " +
+      IntegerToString(count) +
+      "/" +
+      IntegerToString(ADX_TF_COUNT) +
+      " timeframes agree";
+
+   Print(msg);
+
+   if(Alert_Popup)
+      Alert(msg);
+
+   if(Alert_Push)
+      SendNotification(msg);
+}
+
+void ADX_UpdateAgreement()
+{
+   int buy = 0;
+   int sell = 0;
+
+   bool allReady = true;
+
+   for(int i = 0; i < ADX_TF_COUNT; i++)
+   {
+      if(!ADX_Ready[i])
+      {
+         allReady = false;
+         continue;
+      }
+
+      if(ADX_SigState[i] > 0)
+         buy++;
+
+      else if(ADX_SigState[i] < 0)
+         sell++;
+   }
+
+   int dir = 0;
+
+   if(allReady)
+   {
+      if(buy >= g_MinAgree && sell == 0)
+         dir = 1;
+
+      else if(sell >= g_MinAgree && buy == 0)
+         dir = -1;
+   }
+
+   // Alert only when overall direction changes.
+   if(allReady)
+   {
+      if(!g_AlertArmed)
+      {
+         g_AlertArmed = true;
+         g_LastDir = dir;
+      }
+      else if(dir != g_LastDir)
+      {
+         g_LastDir = dir;
+
+         if(dir != 0 && Alert_On_Agree)
+         {
+            ADX_SendSignalAlert(
+               dir,
+               (dir > 0 ? buy : sell)
+            );
+         }
+      }
+   }
+}
+
+void ADX_UpdateAll()
+{
+   bool changed = false;
+
+   for(int i = 0; i < ADX_TF_COUNT; i++)
+   {
+      if(ADX_UpdateTF(i))
+         changed = true;
+   }
+
+   if(changed)
+   {
+      ADX_UpdateAgreement();
+      ChartRedraw(0);
+   }
+}
+
+// Validates ADX inputs, sets panel sizes and creates ADX handles.
+bool ADX_Init()
+{
+   if(ADX_Period < 1)
+   {
+      Print("ADX_Period must be 1 or more");
+      return false;
+   }
+
+   if(Min_DI_Difference < 0.0)
+   {
+      Print("Min_DI_Difference cannot be negative");
+      return false;
+   }
+
+   if(Panel_Width < 100 || Panel_Height < 10)
+   {
+      Print("ADX Panel dimensions are too small");
+      return false;
+   }
+
+   if(Font_Size < 1)
+   {
+      Print("Font_Size must be 1 or more");
+      return false;
+   }
+
+   //================ PANEL DIMENSIONS ==============
+
+   g_Font = (int)MathMax(6, Font_Size);
+
+   double sc = g_Font / 8.0;
+
+   g_Width = (int)MathMax(
+      Panel_Width,
+      (int)MathRound(210 * sc)
+   );
+
+   g_Height = (int)MathMax(
+      Panel_Height,
+      (int)MathRound(g_Font * 2.5)
+   );
+
+   g_MinBars = (int)MathMax(
+      ADX_Period * 3,
+      30
+   );
+
+   g_MinAgree = (int)MathMax(
+      1,
+      MathMin(ADX_TF_COUNT, Min_TF_Agree)
+   );
+
+   //================ COLUMN POSITIONS ==============
+
+   g_ColTF = (int)MathRound(7 * sc);
+   g_ColADX = (int)MathRound(34 * sc);
+   g_ColDI = (int)MathRound(87 * sc);
+   g_ColTrend = (int)MathRound(132 * sc);
+   g_ColSig = (int)MathRound(177 * sc);
+
+   //================ INITIALIZE ARRAYS =============
+
+   for(int i = 0; i < ADX_TF_COUNT; i++)
+   {
+      ADX_Handle[i] = INVALID_HANDLE;
+      ADX_LastBar[i] = 0;
+      ADX_Ready[i] = false;
+      ADX_SigState[i] = 0;
+   }
+
+   //================ CREATE ADX HANDLES ============
+
+   for(int i = 0; i < ADX_TF_COUNT; i++)
+   {
+      ADX_Handle[i] = iADX(
+         _Symbol,
+         ADX_TF[i],
+         ADX_Period
+      );
+
+      if(ADX_Handle[i] == INVALID_HANDLE)
+      {
+         Print(
+            "ADX Handle Failed: ",
+            ADX_TF_Name[i],
+            " Error: ",
+            GetLastError()
+         );
+
+         for(int j = 0; j < i; j++)
+         {
+            if(ADX_Handle[j] != INVALID_HANDLE)
+            {
+               IndicatorRelease(ADX_Handle[j]);
+               ADX_Handle[j] = INVALID_HANDLE;
+            }
+         }
+
+         return false;
+      }
+   }
+
+   g_LastW = 0;
+   g_LastH = 0;
+
+   return true;
+}
+
+// Releases ADX handles and removes ADX objects from the chart.
+void ADX_Deinit()
+{
+   for(int i = 0; i < ADX_TF_COUNT; i++)
+   {
+      if(ADX_Handle[i] != INVALID_HANDLE)
+      {
+         IndicatorRelease(ADX_Handle[i]);
+         ADX_Handle[i] = INVALID_HANDLE;
+      }
+   }
+
+   ObjectsDeleteAll(0, ADX_OBJ_PREFIX);
+}
+
+// Re-layout the ADX panel when the chart size changes.
+void ADX_HandleChartChange()
+{
+   int w = (int)ChartGetInteger(0, CHART_WIDTH_IN_PIXELS);
+   int h = (int)ChartGetInteger(0, CHART_HEIGHT_IN_PIXELS);
+
+   if(w != g_LastW || h != g_LastH)
+   {
+      ADX_LayoutAll();
+      ChartRedraw(0);
+   }
+}
+
 //====================== UI UPDATE ===================================
 void UpdateHistoryPanel()
 {
@@ -2617,6 +3365,27 @@ int OnInit()
       }
    }
 
+   // Initialize ADX panel (validation + handles).
+   if(!ADX_Init())
+   {
+      for(int j = 0; j < MTF_TF_COUNT; j++)
+      {
+         if(mtfEmaFastHandles[j] != INVALID_HANDLE)
+         {
+            IndicatorRelease(mtfEmaFastHandles[j]);
+            mtfEmaFastHandles[j] = INVALID_HANDLE;
+         }
+
+         if(mtfEmaSlowHandles[j] != INVALID_HANDLE)
+         {
+            IndicatorRelease(mtfEmaSlowHandles[j]);
+            mtfEmaSlowHandles[j] = INVALID_HANDLE;
+         }
+      }
+
+      return INIT_PARAMETERS_INCORRECT;
+   }
+
    LoadData();
 
    if(GlobalVariableCheck(gvJournalID) &&
@@ -2637,6 +3406,11 @@ int OnInit()
    CreatePanel();
    MTF_CreateDashboard();
    MTF_UpdateDashboard();
+
+   // ADX panel: draw beside the EMA dashboard and update once.
+   ADX_LayoutAll();
+   ADX_UpdateAll();
+
    UpdateButtonsDynamic();
 
    EventSetTimer(InpCheckSeconds);
@@ -2657,6 +3431,8 @@ void OnDeinit(const int reason)
          IndicatorRelease(mtfEmaSlowHandles[i]);
    }
 
+   ADX_Deinit();
+
    ObjectsDeleteAll(0, "MBM_");
    ObjectsDeleteAll(0, MTF_OBJ_PREFIX);
 }
@@ -2674,6 +3450,7 @@ void OnTimer()
    ManageBasket();
    UpdatePanel();
    MTF_UpdateDashboard();
+   ADX_UpdateAll();
 }
 
 //====================== TRADE TRANSACTION ===========================
@@ -2776,6 +3553,10 @@ void OnChartEvent(
    const string &sparam
 )
 {
+   // ADX panel: re-layout on chart resize.
+   if(id == CHARTEVENT_CHART_CHANGE)
+      ADX_HandleChartChange();
+
    if(id == CHARTEVENT_OBJECT_DRAG)
    {
       if(sparam == BTN_PANEL_BG)
