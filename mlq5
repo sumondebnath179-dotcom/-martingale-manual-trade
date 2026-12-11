@@ -1,8 +1,8 @@
-//| Manual Basket Manager - News Countdown Timer                     |
-//| Version 3.42 - Improved MTF EMA Data Validation                  |
+//| Manual Basket Manager - News Countdown & ADX Panel (Strict Profit Close) |
+//| Version 3.42.1                                                          |
 //+------------------------------------------------------------------+
 #property strict
-#property version   "3.42"
+#property version   "3.42.1"
 #property description "Manual Basket Manager - News Countdown Timer & Improved EMA Dashboard"
 
 #include <Trade/Trade.mqh>
@@ -1200,13 +1200,14 @@ void OpenTrade(const bool isBuy)
 }
 
 //====================== CLOSE BEST ==================================
+// Only closes a trade if its NET PROFIT is positive (> 0)
 void CloseMostProfitable()
 {
    if(closingBasket || accountClosePending)
       return;
 
    ulong bestTicket = 0;
-   double bestNetProfit = -999999.0;
+   double bestNetProfit = 0.0; // <--- Changed from -999999.0 to 0.0
 
    for(int i = PositionsTotal() - 1; i >= 0; i--)
    {
@@ -1222,6 +1223,7 @@ void CloseMostProfitable()
          + PositionGetDouble(POSITION_SWAP)
          - comm;
 
+      // Only consider trades in profit
       if(net > bestNetProfit)
       {
          bestNetProfit = net;
@@ -1230,7 +1232,13 @@ void CloseMostProfitable()
    }
 
    if(bestTicket != 0 && CooldownPassed())
+   {
       trade.PositionClose(bestTicket);
+   }
+   else if(bestTicket == 0)
+   {
+      Print("CLOSE BEST BLOCKED: No profitable trades to close.");
+   }
 }
 
 //====================== BASKET MANAGEMENT ==========================
