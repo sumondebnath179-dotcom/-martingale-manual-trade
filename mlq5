@@ -12,7 +12,7 @@ CTrade trade;
 input group "=== BASKET SETTINGS ==="
 input double InpLot             = 0.01;
 input double InpBasketTP        = 20.0;
-input double InpMaxBasketLoss   = 15.0;
+input double InpMaxBasketLoss   = 10.0;
 
 input group "=== TRAILING BASKET TP ==="
 input bool   InpUseTrailing     = true;
